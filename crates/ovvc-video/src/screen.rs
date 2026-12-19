@@ -2,13 +2,13 @@
 //!
 //! On Wayland the source goes through the xdg-desktop-portal ScreenCast
 //! session and a GStreamer pipewiresrc worker, which is the only supported way
-//! to see the whole desktop. On X11 and Windows an FFmpeg worker grabs the
-//! screen. Both are separate processes that deliver raw I420 frames, so the
-//! rest of the video crate does not care which one is running.
-//!
-//! Each worker has a small bounded channel and a reader thread. A slow
-//! consumer drops frames instead of blocking the display server, and a stop
-//! handle can kill the worker from another thread when a call ends.
+//! to see the whole desktop. On X11 an FFmpeg worker grabs the screen. On
+//! Windows a native GDI `BitBlt` source captures the virtual desktop without
+//! an external program; `OVVC_SCREEN_CAPTURE=ffmpeg` selects the FFmpeg
+//! `gdigrab` path instead. Each worker has a small bounded channel and a
+//! reader thread. A slow consumer drops frames instead of blocking the display
+//! server, and a stop handle can kill the worker from another thread when a
+//! call ends.
 
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -25,7 +25,8 @@ use crate::{MAX_VIDEO_DIMENSION, Result, VideoError};
 /// Screen capture tuning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenSettings {
-    /// Output size after scaling. Both dimensions must be even.
+    /// Maximum output box. The actual frame preserves the source aspect and
+    /// is fitted inside this box; both output dimensions stay even.
     pub width: u32,
     pub height: u32,
     pub frame_rate_num: u32,
@@ -75,17 +76,6 @@ impl ScreenSettings {
         }
         Ok(())
     }
-
-    pub(crate) fn source_info(&self) -> SourceInfo {
-        SourceInfo {
-            width: self.width,
-            height: self.height,
-            format: PixelFormat::I420,
-            frame_rate_num: self.frame_rate_num,
-            frame_rate_den: self.frame_rate_den,
-            kind: SourceKind::Screen,
-        }
-    }
 }
 
 /// A handle that can stop a screen worker from another thread.
@@ -96,6 +86,15 @@ pub struct ScreenStopper {
 }
 
 impl ScreenStopper {
+    /// A stopper for a source that owns a thread but no child process.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn from_flag(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            child: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Ask the worker to finish and kill it. Safe to call more than once.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -263,7 +262,7 @@ impl Drop for ChildFrames {
     }
 }
 
-fn join_bounded(handle: JoinHandle<()>) {
+pub(crate) fn join_bounded(handle: JoinHandle<()>) {
     let deadline = Instant::now() + Duration::from_millis(500);
     while !handle.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -271,6 +270,76 @@ fn join_bounded(handle: JoinHandle<()>) {
     if handle.is_finished() {
         let _ = handle.join();
     }
+}
+
+/// Fit a source size inside a maximum box, preserving the source aspect.
+///
+/// The result is even on both axes because I420 requires it. A zero source
+/// falls back to the box.
+pub(crate) fn fit_within(source_w: u32, source_h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if source_w == 0 || source_h == 0 || box_w == 0 || box_h == 0 {
+        return (box_w.max(2) & !1, box_h.max(2) & !1);
+    }
+    let scale = (box_w as f64 / source_w as f64).min(box_h as f64 / source_h as f64);
+    let even = |value: f64| ((value.floor() as u32).max(2)) & !1;
+    (even(source_w as f64 * scale), even(source_h as f64 * scale))
+}
+
+/// The current screen size in pixels. The full display is what the grabber
+/// captures; the aspect of this size is the aspect the call stage must show.
+#[cfg(target_os = "linux")]
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    let output = Command::new("xdpyinfo").output().ok()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("dimensions:") {
+                let dims = rest.split_whitespace().next()?;
+                let (width, height) = dims.split_once('x')?;
+                if let (Ok(width), Ok(height)) = (width.parse(), height.parse()) {
+                    return Some((width, height));
+                }
+            }
+        }
+    }
+    // xdpyinfo is not universal; xrandr is the fallback.
+    let output = Command::new("xrandr").arg("--query").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if !line.contains('*') {
+            continue;
+        }
+        let token = line.split_whitespace().find(|part| part.contains('x'))?;
+        let token = token.split('+').next().unwrap_or(token);
+        let (width, height) = token.split_once('x')?;
+        if let (Ok(width), Ok(height)) = (width.parse(), height.parse()) {
+            return Some((width, height));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    };
+    // SAFETY: GetSystemMetrics is a pure query and both indices are valid.
+    let (width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    (width > 0 && height > 0).then_some((width as u32, height as u32))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    None
 }
 
 /// An FFmpeg screen grabber for X11 and Windows.
@@ -281,7 +350,18 @@ pub struct FfmpegScreenSource {
 impl FfmpegScreenSource {
     pub fn open(settings: &ScreenSettings) -> Result<Self> {
         settings.validate()?;
-        let info = settings.source_info();
+        // Capture the full display and fit it inside the requested box. The
+        // frame keeps the display's shape instead of being stretched to 16:9.
+        let (source_w, source_h) = display_size().unwrap_or((settings.width, settings.height));
+        let (width, height) = fit_within(source_w, source_h, settings.width, settings.height);
+        let info = SourceInfo {
+            width,
+            height,
+            format: PixelFormat::I420,
+            frame_rate_num: settings.frame_rate_num,
+            frame_rate_den: settings.frame_rate_den,
+            kind: SourceKind::Screen,
+        };
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let rate = format!("{}/{}", settings.frame_rate_num, settings.frame_rate_den);
         let mut command = Command::new("ffmpeg");
@@ -328,7 +408,7 @@ impl FfmpegScreenSource {
 
         command.args([
             "-vf",
-            &format!("scale={}:{}", settings.width, settings.height),
+            &format!("scale={width}:{height}"),
             "-pix_fmt",
             "yuv420p",
             "-an",
@@ -378,6 +458,19 @@ pub fn open_screen_with_stopper(
             return Ok((Box::new(source), stopper));
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        // GDI BitBlt is the native default and needs no external program. The
+        // FFmpeg gdigrab path remains available for comparison or fallback.
+        let use_ffmpeg = std::env::var("OVVC_SCREEN_CAPTURE")
+            .map(|value| value.eq_ignore_ascii_case("ffmpeg"))
+            .unwrap_or(false);
+        if !use_ffmpeg {
+            let source = crate::gdi_screen::GdiScreenSource::open(settings)?;
+            let stopper = source.stopper();
+            return Ok((Box::new(source), stopper));
+        }
+    }
     let source = FfmpegScreenSource::open(settings)?;
     let stopper = source.stopper();
     Ok((Box::new(source), stopper))
@@ -406,6 +499,13 @@ mod tests {
         ScreenSettings::default().validate().expect("valid");
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_windows_display_size_is_available() {
+        let (width, height) = super::display_size().expect("a virtual desktop size");
+        assert!(width > 0 && height > 0);
+    }
+
     #[test]
     fn odd_dimensions_are_rejected() {
         let settings = ScreenSettings {
@@ -426,5 +526,27 @@ mod tests {
             ..ScreenSettings::default()
         };
         assert!(matches!(settings.validate(), Err(VideoError::Capture(_))));
+    }
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    use super::fit_within;
+
+    #[test]
+    fn fit_within_preserves_the_source_aspect() {
+        assert_eq!(fit_within(1920, 1080, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_within(1920, 1200, 1920, 1080), (1728, 1080));
+        assert_eq!(fit_within(2560, 1080, 1920, 1080), (1920, 810));
+        assert_eq!(fit_within(1000, 2000, 1920, 1080), (540, 1080));
+        assert_eq!(fit_within(0, 0, 1280, 720), (1280, 720));
+        for (w, h) in [
+            fit_within(1920, 1200, 1920, 1080),
+            fit_within(2560, 1080, 1920, 1080),
+            fit_within(1000, 2000, 1920, 1080),
+        ] {
+            assert_eq!(w % 2, 0);
+            assert_eq!(h % 2, 0);
+        }
     }
 }

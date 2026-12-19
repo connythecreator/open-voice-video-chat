@@ -2,8 +2,62 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
 use crate::frame::{PixelFormat, VideoFrame};
+use crate::{MAX_VIDEO_DIMENSION, Result, VideoError};
+
+/// Camera capture tuning.
+///
+/// The backends ask the driver for this size and rate and then report what the
+/// driver actually chose. A driver may clamp to its nearest mode, so the
+/// [`SourceInfo`] on the opened source, not these values, is the truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraSettings {
+    /// Requested width in pixels; even and non-zero.
+    pub width: u32,
+    /// Requested height in pixels; even and non-zero.
+    pub height: u32,
+    /// Requested frames per second; non-zero.
+    pub frame_rate: u32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            frame_rate: 30,
+        }
+    }
+}
+
+impl CameraSettings {
+    /// Reject a size a capture backend would refuse or cannot hold.
+    pub fn validate(&self) -> Result<()> {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_VIDEO_DIMENSION
+            || self.height > MAX_VIDEO_DIMENSION
+        {
+            return Err(VideoError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            return Err(VideoError::OddDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if self.frame_rate == 0 || self.frame_rate > 120 {
+            return Err(VideoError::Capture(format!(
+                "camera frame rate must be 1 to 120 fps, got {}",
+                self.frame_rate
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Whether the frames come from a camera or from the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +212,44 @@ impl VideoSource for SyntheticSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceKind, SyntheticSource, VideoSource};
+    use super::{CameraSettings, SourceKind, SyntheticSource, VideoSource};
+
+    #[test]
+    fn camera_settings_validate_size_and_rate() {
+        CameraSettings::default().validate().expect("defaults");
+        assert!(
+            CameraSettings {
+                width: 641,
+                ..CameraSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraSettings {
+                height: 0,
+                ..CameraSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraSettings {
+                frame_rate: 0,
+                ..CameraSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraSettings {
+                frame_rate: 121,
+                ..CameraSettings::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_camera_source_reports_camera_and_advances_timestamps() {

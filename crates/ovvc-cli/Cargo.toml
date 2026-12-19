@@ -11,20 +11,20 @@ categories.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "ovvc"
+name = "ovvc-cli"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
-ovvc-config.workspace = true
-ovvc-control.workspace = true
-ovvc-core.workspace = true
+ovvc-config = { path = "../../../ovvc-utils/crates/ovvc-config" }
+ovvc-control = { path = "../../../ovvc-utils/crates/ovvc-control" }
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
 ovvc-frontend = { path = "../ovvc-frontend" }
-ovvc-ipc.workspace = true
-ovvc-net.workspace = true
-ovvc-remote.workspace = true
+ovvc-ipc = { path = "../../../ovvc-utils/crates/ovvc-ipc" }
+ovvc-net = { path = "../../../ovvc-utils/crates/ovvc-net" }
+ovvc-remote = { path = "../../../ovvc-utils/crates/ovvc-remote" }
 ovvc-theme = { path = "../ovvc-theme" }
 serde.workspace = true
 serde_json.workspace = true

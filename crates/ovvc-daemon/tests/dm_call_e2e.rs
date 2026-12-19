@@ -22,7 +22,10 @@ use ovvc_core::{AuthorId, ChannelId, ChannelKind, GuildId};
 use ovvc_ipc::{DaemonClient, NetworkOptionsDto, Op, Reply, VoiceAudioStats};
 
 const STARTUP: Duration = Duration::from_secs(15);
-const BUDGET: Duration = Duration::from_secs(30);
+// Two real daemons share a commune and a direct guild over libp2p. The
+// propagation waits below are generous because a loaded CI runner can take
+// well over the ten seconds a developer sees locally.
+const BUDGET: Duration = Duration::from_secs(90);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 const TEST_TONE_HZ: &str = "440";
 

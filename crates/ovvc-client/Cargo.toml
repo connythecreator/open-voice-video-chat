@@ -18,13 +18,13 @@ store = ["dep:ovvc-store"]
 
 [dependencies]
 anyhow.workspace = true
-ovvc-client-api.workspace = true
-ovvc-control.workspace = true
-ovvc-core.workspace = true
-ovvc-ipc.workspace = true
-ovvc-media.workspace = true
-ovvc-net.workspace = true
-ovvc-store = { workspace = true, optional = true }
+ovvc-client-api = { path = "../../../ovvc-utils/crates/ovvc-client-api" }
+ovvc-control = { path = "../../../ovvc-utils/crates/ovvc-control" }
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
+ovvc-ipc = { path = "../../../ovvc-utils/crates/ovvc-ipc" }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
+ovvc-net = { path = "../../../ovvc-utils/crates/ovvc-net" }
+ovvc-store = { path = "../../../ovvc-utils/crates/ovvc-store", optional = true }
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 

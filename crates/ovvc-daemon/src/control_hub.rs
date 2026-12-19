@@ -718,6 +718,45 @@ impl ControlHub {
                 // lease as well.
                 state.session.apply(&frame, now)?;
                 outgoing.push(frame);
+
+                // Republish the local state with the heartbeat. Speaking is
+                // edge-triggered and `VoiceJoin` carries no speaking flag, so
+                // a peer that joins late or restarts misses a transition that
+                // happened while it was away. A periodic state frame makes the
+                // roster and the speaker converge within one interval, and it
+                // also repairs a state frame lost or reordered next to a join.
+                let local_state = state
+                    .session
+                    .snapshot(now)
+                    .voice
+                    .into_iter()
+                    .find(|call| call.channel_id == channel_id)
+                    .and_then(|call| {
+                        call.members
+                            .into_iter()
+                            .find(|member| member.author == author)
+                    })
+                    .map(|member| member.state);
+                if let Some(local_state) = local_state {
+                    let frame = ControlFrame::sign(
+                        &identity,
+                        key.0,
+                        key.1,
+                        state.session.election.term(),
+                        ControlKind::VoiceState {
+                            channel_id,
+                            muted: local_state.muted,
+                            deafened: local_state.deafened,
+                            push_to_talk: local_state.push_to_talk,
+                            speaking: local_state.speaking,
+                            video: local_state.video,
+                            screen_share: local_state.screen_share,
+                        },
+                        state.nonce.next(),
+                    )?;
+                    state.session.apply(&frame, now)?;
+                    outgoing.push(frame);
+                }
             }
             // Every call member refreshes its priority, not only the master
             // and backup. A plain member's one-shot `Claim` at join can be

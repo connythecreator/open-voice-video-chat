@@ -109,6 +109,12 @@ pub struct RtcPeerStats {
     /// Frames from this peer dropped because they failed to decrypt, were
     /// replayed, or were from the wrong epoch.
     pub decrypt_errors: u64,
+    /// Outbound video samples dropped because the peer's transport was behind.
+    ///
+    /// Video is sent newest-first, so a dropped sample means newer pictures
+    /// replaced it instead of queueing behind it. A non-zero count is also a
+    /// keyframe request: the following frames reference the dropped one.
+    pub video_dropped: u64,
 }
 
 /// A snapshot of every live peer.
@@ -500,11 +506,41 @@ impl RtcManager {
             if handle.failed() || handle.state() != PeerState::Connected {
                 continue;
             }
-            let ciphertext = match self.encrypt_for_peer(*remote, &packet.payload) {
-                Ok(ciphertext) => ciphertext,
-                Err(err) => {
-                    self.report_send_key_error(*remote, err);
+            // A peer whose handshake has not confirmed yet is waiting, not
+            // failing. Real-time audio is replaceable, so skip this frame for
+            // that peer silently and let the next frame after confirmation
+            // carry it. Sealing before the confirmation is refused by the
+            // keyring, and reporting that refusal as an error turned the
+            // normal post-restart convergence window into a media-key error.
+            let ciphertext = {
+                let keys = match self.keys.read() {
+                    Ok(keys) => keys,
+                    // A poisoned keyring is a genuine failure: refuse to send
+                    // rather than fall back to plaintext.
+                    Err(_) => {
+                        self.report_send_key_error(*remote, CryptoError::NoPeerKey);
+                        continue;
+                    }
+                };
+                if !keys.is_confirmed(*remote) {
+                    // No installed key at all is a genuine missing key and is
+                    // reported (rate-limited). An installed key that has not
+                    // confirmed yet is the handshake window after a join or
+                    // restart: skip the frame silently and send the next one
+                    // once the confirmation verifies.
+                    if !keys.has_peer(*remote) {
+                        drop(keys);
+                        self.report_send_key_error(*remote, CryptoError::NoPeerKey);
+                    }
                     continue;
+                }
+                match keys.encrypt_for(*remote, &packet.payload) {
+                    Ok(ciphertext) => ciphertext,
+                    Err(err) => {
+                        drop(keys);
+                        self.report_send_key_error(*remote, err);
+                        continue;
+                    }
                 }
             };
             if let Err(err) = handle
@@ -555,6 +591,17 @@ impl RtcManager {
                         continue;
                     }
                 };
+                // Waiting for a peer's handshake to confirm is normal after a
+                // join or restart; skip this frame silently and send the next
+                // one once the key is confirmed. A peer with no installed key
+                // at all is a genuine missing key and is reported.
+                if !keys.is_confirmed(*remote) {
+                    if !keys.has_peer(*remote) {
+                        drop(keys);
+                        self.report_send_key_error(*remote, CryptoError::NoPeerKey);
+                    }
+                    continue;
+                }
                 crate::video_e2ee::seal(&keys, *remote, meta, access_unit)
             };
             let sealed = match sealed {
@@ -564,25 +611,12 @@ impl RtcManager {
                     continue;
                 }
             };
-            if let Err(err) = handle.write_video(sealed, timestamp_90k).await {
-                self.emit_error(format!("peer {} video send failed: {err}", remote.short()));
-            }
+            // Video never waits on a slow peer: the handle keeps only the newest
+            // sample and drops stale ones, so this cannot stall other peers or
+            // the local preview. A drop is reported on the peer stats.
+            handle.write_video(sealed, timestamp_90k);
         }
         Ok(())
-    }
-
-    /// Seal one Opus payload for `remote`, or explain why it cannot be sealed.
-    fn encrypt_for_peer(
-        &self,
-        remote: AuthorId,
-        plaintext: &[u8],
-    ) -> std::result::Result<Vec<u8>, CryptoError> {
-        match self.keys.read() {
-            Ok(keys) => keys.encrypt_for(remote, plaintext),
-            // A poisoned keyring is no better than a missing key: refuse to
-            // send rather than fall back to plaintext.
-            Err(_) => Err(CryptoError::NoPeerKey),
-        }
     }
 
     /// Report a send-side key failure, rate-limited to once per peer per epoch.
@@ -634,6 +668,20 @@ impl RtcManager {
             peers,
             decrypt_errors: self.decrypt_errors.load(Ordering::Relaxed),
         }
+    }
+
+    /// Whether any peer needs the local capture to key the next frame.
+    ///
+    /// A peer that dropped an outbound sample, or one that lost a picture and
+    /// sent a PLI, sets this. Reading it clears the request. The daemon owns the
+    /// encoder, so it must call `VideoHandle::request_keyframe` when this is
+    /// true; until then the stream recovers at the encoder's own GOP interval.
+    pub fn take_keyframe_request(&self) -> bool {
+        let mut requested = false;
+        for handle in self.peers.values() {
+            requested |= handle.take_keyframe_request();
+        }
+        requested
     }
 
     /// Whether a key is installed for `author` and, if so, its epoch.

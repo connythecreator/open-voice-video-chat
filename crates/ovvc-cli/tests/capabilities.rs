@@ -9,14 +9,15 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 const STARTUP: Duration = Duration::from_secs(15);
 
 static DAEMON_BINARY: OnceLock<PathBuf> = OnceLock::new();
 
 /// The daemon binary next to the CLI binary. `cargo test -p ovvc-cli` does not
-/// build sibling packages, so build it once if the workspace build has not
-/// already produced it.
+/// build sibling packages, so build it once even when a sibling exists: a
+/// daemon left by an earlier build can be stale, and a stale daemon refuses a
+/// handshake for a capability the freshly built client now advertises.
 fn daemon_binary() -> PathBuf {
     DAEMON_BINARY
         .get_or_init(|| {
@@ -25,9 +26,6 @@ fn daemon_binary() -> PathBuf {
             }
             let cli = PathBuf::from(BIN);
             let sibling = cli.with_file_name("ovvc-daemon");
-            if sibling.is_file() {
-                return sibling;
-            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "-p", "ovvc-daemon"])
                 .status()

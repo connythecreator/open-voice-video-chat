@@ -21,7 +21,7 @@ refused at the boundary instead of being misread.
 | Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
 | Guild sync protocol | `/ovvc/5`, with `/ovvc/4` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 11.7, flat counter 34 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 0.5, flat counter 5 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -434,34 +434,41 @@ another user on the same host cannot attach.
   After the handshake the limit is `MAX_ATTACHMENT_BYTES` plus 1 MiB, because
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
-* **Compatibility.** `IPC_PROTOCOL` is 11.7 and the flat `IPC_VERSION` counter
-  is 34. Compatibility is decided on the major number alone, so an 11.x client
-  and an 11.y daemon keep talking when only additive frames changed. A
-  postcard-incompatible shape change bumps the major number. Version 10.0
-  added the adaptive voice-profile fields to `VoiceAudioStats`; version 11.0
-  added `media_key_schedule` and `key_confirmed`, a postcard shape change that
-  a 10.x frontend cannot decode; version 11.1 adds `DaemonEvent::Resync
-  { skipped }` (`91a5575`), an additive frame. Version 11.4 appends
-  `Op::CreateThread`, `Op::ListThreads` and `Reply::Threads` behind the
-  daemon-only `threads` capability, so no older discriminant moves. Version
-  11.5 appends `Op::RoleWrite`, which carries one role create/update/delete,
-  assignment/revoke or channel-override write behind the daemon-only
-  `role-write` capability. It reuses `Reply::Event` and answers `Reply::Unit`
-  for an override clear, so no existing discriminant moves. Version 11.6
-  appends `Op::Moderation`, which carries one kick/ban/timeout/purge action and
-  answers `Reply::Event`, and `Op::ModerationState`, which answers the caller's
-  own `Reply::ModerationState`. Both sit behind the daemon-only `moderation`
-  capability. Version 11.7 appends `Op::SetLowBandwidth`, which toggles the
-  local transport and media profile and answers `Reply::Unit`, behind the
-  daemon-only `low-bandwidth` capability, so no existing discriminant moves.
+* **Compatibility.** The 0.5 line sets `IPC_PROTOCOL` to the build's
+  `major.minor`, so this tree is 0.5 with a flat `IPC_VERSION` counter of 5.
+  Compatibility is decided on the major number alone, so matching majors keep
+  talking when only additive frames changed. A postcard-incompatible shape
+  change bumps the major number. The reset fences every 11.x peer at the
+  handshake: a 0.5 daemon and an 11.x frontend refuse each other instead of
+  misreading an appended discriminant. The historical sequence still explains
+  the shape: version 10.0 added the adaptive voice-profile fields to
+  `VoiceAudioStats`; version 11.0 added `media_key_schedule` and
+  `key_confirmed`, a postcard shape change that a 10.x frontend cannot decode;
+  version 11.1 added `DaemonEvent::Resync { skipped }` (`91a5575`), an additive
+  frame; 11.4 appended `Op::CreateThread`, `Op::ListThreads` and
+  `Reply::Threads`; 11.5 appended `Op::RoleWrite`; 11.6 appended
+  `Op::Moderation` and `Op::ModerationState`; and 11.7 appended
+  `Op::SetLowBandwidth`. The 0.5 surface folds in everything appended after
+  that: `Op::EmojiWrite`, `Op::EmojiList`, `Op::GetVideoOptions`,
+  `Op::SetVideoOptions`, `Op::ListFriends`, `Op::GetSocialSettings`,
+  `Op::SetSocialSettings`, `Op::SendFriendRequest`,
+  `Op::RespondFriendRequest`, `Op::BlockPeer`, `Op::UnblockPeer`,
+  `Op::DeleteGuild`, `Op::SetOutputVolume`, `Op::SetUserVolume`,
+  `Op::SetMicTest`, `Op::GetVoiceInput`, `Op::SetVoiceInput`,
+  `Op::GetVideoStatus` and `Op::SetPushToMuteHeld`, each behind its own
+  capability and each appended so no earlier discriminant moves.
 * **Capabilities.** The registry is closed and both ends only advertise known
-  names. The daemon advertises `voice`, `voice-audio`, `control`, `presence`,
-  `typing`, `dm`, `attachments`, `notifications`, `policy`, `capabilities`,
-  `pq-hybrid`, `threads`, `role-write`, `moderation` and `low-bandwidth`. A
-  frontend also advertises `theme`. An unknown client capability
-  is rejected so a new client cannot assume an old daemon understands it.
-  `low-bandwidth` gates `Op::SetLowBandwidth` (IPC 11.7): it toggles transport
-  coalescing/compression and media caps, never event signatures.
+  names. The daemon advertises `voice`, `voice-audio`, `video`, `control`,
+  `presence`, `typing`, `dm`, `dm-call`, `attachments`, `notifications`,
+  `policy`, `capabilities`, `audio-devices`, `pq-hybrid`, `events-after`,
+  `channel-events-after`, `read-cursor`, `permissions`, `threads`,
+  `role-write`, `moderation`, `low-bandwidth`, `emoji`, `video-options`,
+  `social`, `commune-delete`, `voice-input` and `screen-audio`. A frontend also
+  advertises `theme`. An unknown client capability is rejected so a new client
+  cannot assume an old daemon understands it. `low-bandwidth` gates
+  `Op::SetLowBandwidth` (appended at IPC 11.7 and still advertised on the 0.5
+  surface): it toggles transport coalescing/compression and media caps, never
+  event signatures.
 * **Runtime report.** `Op::Capabilities` returns what this build actually
   compiled and selected: audio backends, the selected backend, implemented
   codecs, media transports, feature flags and whether video is descriptor only.

@@ -148,6 +148,12 @@ pub struct NickRegistry {
     inner: Mutex<HashMap<String, u64>>,
 }
 
+impl Default for NickRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NickRegistry {
     pub fn new() -> Self {
         Self {

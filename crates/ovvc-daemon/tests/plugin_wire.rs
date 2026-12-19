@@ -697,7 +697,7 @@ async fn a_notification_rule_only_changes_the_local_decision() {
                 _ => None,
             },
         );
-        (state.peers.len() >= 1).then_some(())
+        (!state.peers.is_empty()).then_some(())
     })
     .await;
 

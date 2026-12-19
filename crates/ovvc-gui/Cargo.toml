@@ -36,11 +36,11 @@ directories.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
-ovvc-control.workspace = true
-ovvc-config.workspace = true
-ovvc-core.workspace = true
+ovvc-control = { path = "../../../ovvc-utils/crates/ovvc-control" }
+ovvc-config = { path = "../../../ovvc-utils/crates/ovvc-config" }
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
 ovvc-frontend = { path = "../ovvc-frontend" }
-ovvc-ipc.workspace = true
+ovvc-ipc = { path = "../../../ovvc-utils/crates/ovvc-ipc" }
 ovvc-theme = { path = "../ovvc-theme" }
 ovvc-video = { path = "../ovvc-video" }
 time.workspace = true
@@ -50,6 +50,7 @@ tokio = { workspace = true }
 # needs DX12 explicitly or wgpu panics at startup with no implemented backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, optional = true, features = ["x11", "wayland"] }
+libc.workspace = true
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -62,7 +63,7 @@ wgpu = { workspace = true, optional = true }
 [dev-dependencies]
 # The headless test support builds its own render state on top of the wgpu
 # renderer that egui_kittest would otherwise create once per test.
-egui-wgpu = "0.37.0"
-egui_kittest = { version = "0.37.0", features = ["wgpu"] }
-ovvc-media.workspace = true
+egui-wgpu = "0.38.0"
+egui_kittest = { version = "0.38.0", features = ["wgpu"] }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
 tempfile.workspace = true

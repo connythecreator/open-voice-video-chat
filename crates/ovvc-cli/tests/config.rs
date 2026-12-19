@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_ovvc");
+const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
 
 struct Fixture {
     _dir: TempDir,

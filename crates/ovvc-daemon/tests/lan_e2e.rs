@@ -8,8 +8,9 @@
 //! checked in both directions after reconnecting, and again after restarting
 //! one daemon from its own store.
 //!
-//! The physical cross-machine script remains `scripts/e2e-two-machines-lan.sh`;
-//! this test covers the same protocol path without SSH or a second host.
+//! The physical cross-machine script lives in the maintainer-local archive
+//! outside this repository; this test covers the same protocol path without
+//! SSH or a second host.
 //!
 //! Run with:
 //!

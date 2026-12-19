@@ -29,8 +29,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use ovvc_control::PresenceStatus;
 use ovvc_core::{
     Attachment, AuthorId, CategoryMeta, ChannelId, ChannelKind, ChannelMeta, ChannelView,
-    DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta, Identity,
-    Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
+    Diagnostic, DirectConversation, EventBody, EventId, EventKind, EventPage, GuildId, GuildMeta,
+    Identity, Invite, MemberInfo, MemberProfile, NotificationSettings, SignedEvent,
 };
 use ovvc_ipc::{
     AudioDeviceDto, ChannelTreeDto, ConnectionStateDto, DaemonEvent, DaemonStatusDto, IpcError, Op,
@@ -1842,6 +1842,7 @@ fn escape_closes_every_dialog() {
         Dialog::Join,
         Dialog::Invite,
         Dialog::ChannelSettings,
+        Dialog::Errors,
     ];
     for dialog in dialogs {
         run.harness.state_mut().state.dialog = dialog;
@@ -2112,11 +2113,11 @@ fn reconnect_after_an_offline_settings_write_asks_for_settings_once() {
         [1180.0, 1400.0],
     );
     run.fake.borrow_mut().error_chance = 0;
-    run.click_label_or_fail("[T]");
+    run.click_label_or_fail("settings");
     assert_eq!(run.state().screen, ScreenView::Settings);
     assert_eq!(run.state().settings_tab, SettingsTab::Preferences);
-    // Notifications are an advanced row and sit near the top of Preferences, so
-    // the write stays reachable without scrolling the list.
+    // Notifications are their own tab now, so switch there before the write.
+    run.harness.state_mut().state.settings_tab = SettingsTab::Notifications;
     run.harness.state_mut().state.detail_level = DetailLevel::Advanced;
     run.step();
 
@@ -2165,7 +2166,6 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
     for needle in [
         "Ada",
         "builds small tools and reads logs",
-        "she/her",
         "https://example.com/ada",
         "https://example.com/notes",
     ] {
@@ -2174,6 +2174,13 @@ fn clicking_a_member_opens_their_profile_with_the_published_fields() {
             "the profile dialog did not show {needle:?}; text: {texts:?}"
         );
     }
+    // Pronouns are not a GUI field any more, so the card must not show them.
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("she/her") || text.eq_ignore_ascii_case("pronouns")),
+        "the profile dialog still shows pronouns: {texts:?}"
+    );
     assert!(
         !texts.iter().any(|text| text == "Ada (you)"),
         "another member was marked as you: {texts:?}"
@@ -2193,7 +2200,6 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
     for needle in [
         "Conleth (you)",
         "writes small tools and reads logs",
-        "they/them",
         "https://example.com/conleth",
     ] {
         assert!(
@@ -2201,6 +2207,12 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
             "your profile did not show {needle:?}; text: {texts:?}"
         );
     }
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("they/them") || text.eq_ignore_ascii_case("pronouns")),
+        "your profile still shows pronouns: {texts:?}"
+    );
     assert!(
         texts.iter().any(|text| text == "[e] edit profile"),
         "your profile did not offer the edit action: {texts:?}"
@@ -2352,18 +2364,32 @@ fn the_window_says_commune_and_never_says_guild() {
     run.assert_no_guild("the getting-started window");
     run.harness.state_mut().state.wizard_step = None;
 
-    // The one allowed hit is the daemon's wire-level protocol error. Prove the
-    // allowance only covers that exact line.
-    run.harness.state_mut().state.error = Some("guild mismatch".to_string());
+    // The raw daemon protocol text is never rendered. The errors dialog shows
+    // the registry code and sentence instead, and still says "commune". The
+    // DM page owns the window, so close it to get back to the chat chrome and
+    // its dialog layer.
+    {
+        let state = &mut run.harness.state_mut().state;
+        state.dm.open = false;
+        state.push_diagnostic(
+            &Diagnostic::operational("guild mismatch").with_context("control frame"),
+        );
+        state.dialog = Dialog::Errors;
+    }
+    run.step();
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts
+        !texts
             .iter()
             .any(|text| text.eq_ignore_ascii_case("guild mismatch")),
-        "the protocol error was not rendered: {texts:?}"
+        "the raw protocol error was rendered: {texts:?}"
     );
-    run.assert_no_guild("the protocol error strip");
+    assert!(
+        texts.iter().any(|text| text.contains("OVVC-E-0117")),
+        "the registry code was not rendered: {texts:?}"
+    );
+    run.assert_no_guild("the error dialog");
 }
 
 #[test]
@@ -2511,12 +2537,16 @@ fn the_voice_settings_pickers_show_the_current_devices() {
     run.step();
     let texts = run.visible_texts();
     assert!(
-        texts.iter().any(|text| text.contains("plughw:1,0")),
-        "the capture picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("USB microphone")),
+        "the capture picker did not show the friendly device name: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text.contains("plughw:0,0")),
-        "the playback picker did not show the current device: {texts:?}"
+        texts.iter().any(|text| text.contains("Built-in speakers")),
+        "the playback picker did not show the friendly device name: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("plughw:")),
+        "the picker put a technical device name in the visible row: {texts:?}"
     );
 }
 

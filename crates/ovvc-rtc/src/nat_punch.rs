@@ -25,9 +25,9 @@ pub fn punch_nonce(call: CallId, first: AuthorId, second: AuthorId) -> [u8; 16] 
     hasher.update(low.as_bytes());
     hasher.update(high.as_bytes());
     let digest = hasher.finalize();
-    let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(&digest.as_bytes()[..16]);
-    nonce
+    digest.as_bytes()[..16]
+        .try_into()
+        .expect("blake3 digest is 32 bytes")
 }
 
 /// Punch towards `remote` until it echoes `nonce`, returning the source that

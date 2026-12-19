@@ -104,6 +104,10 @@ pub struct LogEntry {
     pub stage: &'static str,
     pub message: String,
     pub tone: Tone,
+    /// How many identical consecutive attempts this row represents. A daemon
+    /// that is refusing every retry updates one row instead of flooding the
+    /// pane.
+    pub count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,7 +205,7 @@ impl Startup {
         if startup.failure.is_none() {
             startup.stages[Stage::Commune.index()] = StageState::Active;
             startup.active_since = now;
-            startup.log_info("commune", "attaching to the daemon");
+            startup.log_info("commune", "starting the local service");
         }
         startup
     }
@@ -339,7 +343,7 @@ impl Startup {
             Message::Reply { tag, result } => self.observe_reply(tag, result, now),
             Message::DaemonState(state) => {
                 if state.connected {
-                    self.log_ok("commune", "daemon connected");
+                    self.log_ok("commune", "connected");
                 } else if state.terminal && self.failure.is_none() {
                     // A rejected handshake or protocol mismatch will not fix
                     // itself. Do not spend the whole timeout pretending to
@@ -350,7 +354,7 @@ impl Startup {
                     self.fail(
                         Failure {
                             class: ErrorClass::Operational,
-                            message: "the daemon refused this client, restart it".to_string(),
+                            message: "this client was refused; restart the app".to_string(),
                             stage: Stage::Commune,
                             log_path: None,
                         },
@@ -366,7 +370,7 @@ impl Startup {
                     self.fail(
                         Failure {
                             class: ErrorClass::Operational,
-                            message: "could not start the daemon client".to_string(),
+                            message: "could not start the app".to_string(),
                             stage: Stage::Commune,
                             log_path: None,
                         },
@@ -685,8 +689,8 @@ impl Startup {
         let class = class_for(error.kind);
         let message = match class {
             ErrorClass::Bug => "an internal error stopped the sync".to_string(),
-            ErrorClass::Operational => "the daemon did not answer".to_string(),
-            ErrorClass::Security => "the daemon refused the session".to_string(),
+            ErrorClass::Operational => "the local service did not answer".to_string(),
+            ErrorClass::Security => "the session was refused".to_string(),
             ErrorClass::Policy => "a policy stopped the sync".to_string(),
             ErrorClass::User => error.message.clone(),
         };
@@ -760,11 +764,21 @@ impl Startup {
     }
 
     fn push_log(&mut self, stage: &'static str, message: &str, tone: Tone) {
+        if let Some(last) = self.log.last_mut()
+            && last.stage == stage
+            && last.message == message
+            && last.tone == tone
+        {
+            last.at = clock();
+            last.count = last.count.saturating_add(1);
+            return;
+        }
         self.log.push(LogEntry {
             at: clock(),
             stage,
             message: message.to_string(),
             tone,
+            count: 1,
         });
     }
 }
@@ -1080,6 +1094,20 @@ mod tests {
             startup.failure().expect("failure").class,
             ErrorClass::Security
         );
+    }
+
+    #[test]
+    fn identical_consecutive_log_lines_coalesce() {
+        let now = Instant::now();
+        let mut startup = Startup::new(Plugins { allowed: 0 }, now);
+        startup.log.clear();
+        startup.log_error("commune", "daemon rejected the handshake");
+        startup.log_error("commune", "daemon rejected the handshake");
+        startup.log_error("commune", "a different refusal");
+
+        assert_eq!(startup.log().len(), 2);
+        assert_eq!(startup.log()[0].count, 2);
+        assert_eq!(startup.log()[1].count, 1);
     }
 
     #[test]

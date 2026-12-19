@@ -77,7 +77,7 @@ impl Bridge {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = message_tx.try_send(Message::BridgeError(format!(
-                            "could not start the daemon client runtime: {error}"
+                            "could not start the app runtime: {error}"
                         )));
                         ctx.request_repaint();
                         return;
@@ -326,13 +326,13 @@ async fn send_rich(
             Reply::BlobId(stored) if stored == staged.attachment.hash => {}
             Reply::BlobId(stored) => {
                 return Err(ovvc_ipc::IpcError::internal(format!(
-                    "the daemon stored the file as {stored}, expected {}",
+                    "the file was stored as {stored}, expected {}",
                     staged.attachment.hash
                 )));
             }
             _ => {
                 return Err(ovvc_ipc::IpcError::internal(
-                    "the daemon sent an unexpected reply to a blob upload".to_string(),
+                    "unexpected reply to a blob upload".to_string(),
                 ));
             }
         }
@@ -374,7 +374,7 @@ async fn save_attachment(
         }
         _ => {
             return Err(AttachmentSaveError::Local(
-                "the daemon sent an unexpected reply to a blob fetch".to_string(),
+                "unexpected reply to a blob fetch".to_string(),
             ));
         }
     };
@@ -383,7 +383,7 @@ async fn save_attachment(
     // are written under a name that claims that hash.
     if ovvc_core::hash_bytes(&bytes) != attachment.hash {
         return Err(AttachmentSaveError::Local(format!(
-            "the daemon returned bytes that do not match {}",
+            "returned bytes that do not match {}",
             attachment.hash
         )));
     }

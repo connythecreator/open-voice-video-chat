@@ -5,11 +5,138 @@ All notable changes to ovvc are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The project is pre-1.0, so a minor
 version may change a wire format and refuse an older peer at the boundary.
 
-## [0.1.0] - Unreleased
-
-The first coherent release line. No tag or published artifact exists yet.
+## [Unreleased]
 
 ### Added
+
+* **Master and per-user volume.** A call now honours a persisted
+  `audio.output_volume_percent` (0–200%, default 100) on every mixed frame, and
+  right-clicking a member in the roster sets that member's own gain (0–200%)
+  in the mix. The wire version now tracks the build: `IPC_PROTOCOL` is `0.5`
+  and `IPC_VERSION` is `5`, appending `Op::SetOutputVolume` and
+  `Op::SetUserVolume` behind the existing `voice-audio` capability, and
+  fencing every 11.x peer at the handshake.
+* **Mic test.** While in a call, the voice settings loop the microphone back
+  through the speaker; the network path stays silent and remote playback is
+  suppressed for the duration, so the user hears only their own mic.
+* **Voice input modes and sensitivity.** The microphone can send every frame
+  (`open`), only while F8 is held (`ptt`), or only while the speaking detector
+  hears voice (`voice`). Sensitivity moves the voice-activity threshold, and
+  the settings are stored in `voice-input.json` so a restart keeps them.
+  `Op::GetVoiceInput` and `Op::SetVoiceInput` are appended behind the new
+  `voice-input` capability.
+* **Capture processing.** The engine can zero frames below the voice-activity
+  threshold (noise gate) and smooth a gain toward a target level (automatic
+  gain). Both are real per-frame processing with no steady-state allocation,
+  and both are switches in the voice settings.
+* **Streamer mode.** A privacy switch hides invite addresses, invite codes and
+  the local author id while the window is shared, persists the choice beside
+  the other presentation preferences, and marks the top bar while it is on.
+* **Camera tuning.** The camera settings ask the driver for an even width,
+  height and frame rate (480p/720p/1080p at 15/30/60 fps). V4L2 applies the
+  format and interval; Media Foundation requests the media type. Both report
+  the mode the driver actually chose, and a change restarts only the camera
+  capture.
+* **Echo cancellation.** A sparse normalised-LMS filter subtracts the speaker
+  echo from the captured frame before Opus, using the rendered playback as its
+  reference. Adaptation pauses on frame-level double talk. It is a real filter,
+  not a toggle that only changes a setting.
+* **Hardware encoder selection.** Video options gained a hardware-acceleration
+  switch. The daemon tries a VP9 VAAPI or QSV encoder first and falls back to
+  software `libvpx-vp9`; `Op::GetVideoStatus` reports the encoder and mode that
+  actually ran.
+* **Screen-share audio.** While sharing the screen, the daemon can open the
+  default sink's PulseAudio/PipeWire monitor, decode it to 48 kHz mono and sum
+  it into the outgoing opus stream. The `screen-audio` capability is advertised
+  only where the path exists, and a missing monitor fails without stopping the
+  call.
+* **Persisted video options.** Camera, screen, encoder and share-audio choices
+  now live in `video-options.json`, seeded from `[video]` on first start.
+* **Push-to-mute.** F9 silences the microphone while held. It is local device
+  state, never the published mute flag, and releasing it restores the active
+  input mode. The key can be switched off in voice settings.
+* **Bitrate ceiling.** A video cap of auto, 1, 2 or 4 Mbps passes `-b:v`,
+  `-maxrate` and a two-second `-bufsize` to the encoder; auto keeps the
+  constant-quality path.
+* **Priority speaker.** While the local detector hears voice, remote playback
+  is ducked to 35% with a short release, so the local talker is easier to hear.
+* **Fullscreen share.** A shared screen opens over the whole window, with an
+  exit control and Escape. The viewer picks the local share first, then any
+  member currently sharing.
+
+### Changed
+
+* **Speaking indicator.** The call stage marks the active speaker with a
+  vertical spectrum drawn from the base of the participant card instead of the
+  `[spk]` text marker and a solid green tile fill. The bars scale with the
+  call's level and are clipped to the card.
+* **Type scale, contrast and spacing.** Body and description text now never
+  falls below 12 px, setting labels are 14 px, section headers are 12 px bold
+  accent, descriptions use the muted colour instead of the faint one, and the
+  settings gutter and label-to-description gaps sit on the 8 px grid. The
+  OpenPencil source, `ovvc-design/UI-RULES.md` and the GUI read the same rules.
+* **Dependency and repository hygiene.** The public repository now runs the
+  branch, review and security automation described in
+  [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
+  pull-request titles, CodeQL, dependency review, a RustSec audit, OpenSSF
+  Scorecard, Dependabot and issue forms. `postcard` no longer enables its
+  `heapless` backend, the IRC gateway loads TLS material through
+  `rustls-pki-types`, and the upstream advisories accepted for this line are
+  recorded in `.cargo/audit.toml`.
+
+## [0.5.0-alpha.1] - 2026-12-12
+
+The first tester drop for the v0.1 feature line. This is an alpha:
+design-review controls and planned-only settings sections are compiled out of a
+default build, and the interface copy is user-facing rather than
+developer-facing. Linux is the supported platform; Windows now compiles a
+native WASAPI audio backend but its runtime is still unproven end to end. The
+unproven paths below still apply.
+
+### Added
+
+* **Platform-native media backends.** A plain `cargo build` now compiles the
+  backend the running target needs, without a feature flag: V4L2 camera capture
+  and the runtime-loaded ALSA audio backend on Linux, and WASAPI capture and
+  playback on Windows. PipeWire audio stays opt-in with `--features pipewire`,
+  so a default Linux build needs no PipeWire development headers and a binary
+  starts on a machine without PipeWire installed.
+* **Windows WASAPI audio backend.** `ovvc-audio` compiles a WASAPI capture and
+  playback backend through `cpal` on Windows. It opens the system default
+  endpoints unless a device is configured, requests 48 kHz mono 16-bit audio,
+  enumerates devices with friendly endpoint names, and falls back to the null
+  backend when no device or no 48 kHz format is available. The audio pickers
+  show the friendly name and keep the stable device id as the stored key and a
+  tooltip.
+* **Windows Media Foundation camera backend.** `ovvc-video` compiles a Media
+  Foundation webcam source on Windows. A capture thread owns the source reader,
+  requests packed RGB32 at 640x480/30 with a native-geometry fallback, converts
+  BGRX rows (including bottom-up strides) to the crate's RGBA layout, and feeds
+  the same video pipeline as the Linux V4L2 source. No feature flag is needed:
+  the backend is part of every Windows build.
+* **Native Windows screen capture.** The Windows screen source now uses GDI
+  `BitBlt` on the virtual desktop instead of requiring an `ffmpeg.exe`. It
+  preserves the source aspect with a box-filter downscale, honors the frame
+  rate and the bounded drop policy, and exposes the same `ScreenStopper` as the
+  other sources. `OVVC_SCREEN_CAPTURE=ffmpeg` keeps the FFmpeg `gdigrab` path.
+  The VP9 encoder still prefers FFmpeg; the pure-Rust AV1 encoder remains the
+  fallback.
+* **Local commune delete** (`Op::DeleteGuild`, IPC 11.11/38). A member can
+  leave and remove this device's copy of a commune, including its event log,
+  index shard, metadata and event-id directory entries. Other members keep
+  their copies; this is not a signed delete-for-everyone. The GUI control is
+  gated by the daemon-only `commune-delete` capability, and `ovvc
+  delete-commune <guild>` (alias `forget`) is the explicit CLI path. Direct
+  conversations are refused; the DM list owns those.
+* **One multi-call binary** (`ovvc`). The window, terminal client, daemon, CLI
+  and IRC gateway now live in one executable that picks a component from
+  `argv[0]` or its first word. `cargo run` at the root still opens the window,
+  and the installed `ovvc-gui`, `ovvc-daemon`, `ovvc-tui`, `ovvc-irc` and
+  `ovvc-cli` names are symlinks to it, so scripts, units and desktop entries
+  keep working. A headless build
+  (`-p ovvc --no-default-features --features cli,daemon,tui,irc`) drops the
+  graphics stack. Frontends still start the daemon as a separate process, so
+  the store keeps one writer and the sandbox boundary is unchanged.
 
 * **Host firewall awareness** (`95154ee`, merged `159e1b0`). `ovvc firewall
   check [--port N] [--json]` inspects ufw, firewalld, nftables and iptables
@@ -19,12 +146,13 @@ The first coherent release line. No tag or published artifact exists yet.
   program never opens a firewall, never asks for root and never changes a rule.
   See `docs/FIREWALLS.md`.
 * **Erasure-coding library** (`be3e2f9`, merged `5e56fc4`). The new
-  `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, BLAKE3
-  per-shard hashes bound to the batch identity and index, and a Merkle shard
-  manifest with a 16 MiB batch cap and deterministic output. It is a standalone
-  library: it does **not** assign shards, sign the manifest, store shards or
-  touch the network, and it is **not wired into the store**. No erasure-coded
-  storage ships.
+  `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, a
+  deterministic per-batch mask over the input (so a shard from another batch
+  has different bytes and is refused), BLAKE3 per-shard hashes bound to the
+  batch identity and index, and a Merkle shard manifest with a 16 MiB batch cap
+  and deterministic output. It is a standalone library: it does **not** assign
+  shards, sign the manifest, store shards or touch the network, and it is
+  **not wired into the store**. No erasure-coded storage ships.
 * **Five fuzz targets** (`2e148b3`, merged `021a09a`). `event`, `invite`,
   `irc_line`, `courier_fragment` and `frame` each have a checked-in seed corpus
   under `fuzz/corpus/`, with `fuzz/.gitignore` un-ignoring that corpus. The
@@ -234,6 +362,20 @@ The first coherent release line. No tag or published artifact exists yet.
   peer-credential check.
 
 ### Fixed
+
+* **Voice call panel** (2026-12-11). The screen share was a fixed 170 px
+  thumbnail; it now takes the panel width, follows the frame's aspect and is
+  capped by the window, and the call panel scrolls so a stage and a tile grid
+  stay reachable. A joined call no longer printed every participant three
+  times: the duplicate `participants` line and the second `members` roster are
+  gone, the tile captions carry speaking/mute/deaf/PTT, and a member sharing
+  without a camera is no longer repeated as a blank tile. A caller watching a
+  call without joining still gets the member roster.
+* **Camera on by default** (2026-12-11). The multi-call `ovvc` product build
+  now includes the V4L2 camera (`v4l2`), so the camera control works after one
+  `cargo run` / `cargo build` instead of returning "this daemon build has no
+  camera backend". Build hosts without libclang can use
+  `--no-default-features --features all`; screen capture is unaffected.
 
 * Version 1 invites could forge the founder pin (`f3b41e9`, merged `4bc46be`):
   `verify` exempted version 1 from `host == founder` and the v1 signature

@@ -115,8 +115,16 @@ travel over the same encrypted media transports as voice. The GUI exposes
 camera and screen controls in a call, a late joiner asks the capture service
 for a fresh keyframe, and the star hub forwards the origin author's frame to
 the other leaves. The TUI has no video controls yet. Video is single-layer
-VP9, and capture on Linux needs the `v4l2` daemon feature for the camera or
-the desktop portal or FFmpeg for the screen.
+VP9; capture uses V4L2 or Media Foundation for the camera and the desktop
+portal, FFmpeg or GDI for the screen in the default build. The encoder prefers
+a hardware VP9 path (VAAPI or QSV) when the host provides one and falls back to
+software `libvpx-vp9`; `Op::GetVideoStatus` reports the encoder and the mode
+that actually ran. Video options request an even 480p/720p/1080p size at
+15/30/60 fps, the backend reports the mode the driver chose, and the bitrate
+ceiling is auto, 1, 2 or 4 Mbps. While the screen is shared, a Linux build with
+a PulseAudio or PipeWire monitor captures the default sink, decodes it to
+48 kHz mono and sums it into the outgoing Opus stream; the `screen-audio`
+capability is advertised only where that path exists.
 
 ## Jitter buffer and speaking detection
 
@@ -280,14 +288,21 @@ The engine configuration fixes 48 kHz, mono, 10, 20 or 40 ms frames and a
 positive bitrate. The capture and playback audio graphs are declarative TOML
 pipelines with bounded node and input counts, and both are validated before a
 call starts. Mute, deafen and push-to-talk are applied on the capture or
-playback side without tearing down audio state.
+playback side without tearing down audio state. The engine also runs the
+capture processing the voice settings expose: a noise gate zeroes frames below
+the speaking threshold, automatic gain smooths the input toward a target, and
+a sparse normalised-LMS echo canceller subtracts the rendered playback from the
+captured frame, pausing adaptation on frame-level double talk.
 
 ## Limits
 
 * Video is single-layer VP9. An encoder that emits several spatial layers in
-  one access unit is not supported. Camera capture on Linux needs the daemon
-  built with the `v4l2` feature, and screen capture uses the desktop portal or
-  FFmpeg.
+  one access unit is not supported. The default Linux and Windows builds carry
+  the camera and screen sources; a hardware VP9 encoder is a preference, not a
+  requirement, and software `libvpx-vp9` is always the fallback.
+* Screen-share audio captures the desktop monitor on Linux only. A build with
+  no PulseAudio or PipeWire monitor advertises no `screen-audio` capability and
+  keeps the call running without it.
 * No live Codec 2 path. `voice-low` ships as narrowband Opus, but the Codec 2
   `voice-minimal` tier has no backend and the configuration rejects it.
 * No per-message ratchet. Key confirmation is explicit: media stays refused in

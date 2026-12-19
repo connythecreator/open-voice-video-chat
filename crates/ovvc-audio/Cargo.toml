@@ -11,8 +11,8 @@ categories.workspace = true
 publish.workspace = true
 
 [dependencies]
-ovvc-core.workspace = true
-ovvc-media.workspace = true
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -33,11 +33,16 @@ pipewire = { version = "0.10.1", optional = true, features = ["v0_3_49"] }
 libloading = "0.9"
 libc.workspace = true
 
+# cpal's Windows backend is WASAPI. It is pure Rust on Windows (it binds the
+# Windows audio COM APIs); the Linux build never compiles it. The backend is
+# part of every Windows build, so `cargo build` needs no extra feature flag.
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.18", default-features = false }
+
 [features]
 # The PipeWire device backend is optional so the workspace builds on machines
 # without the PipeWire development headers. Enable it with
-# `--features pipewire` after staging the headers with
-# `source scripts/audio-dev-env.sh`.
+# `--features pipewire` after installing the PipeWire development headers.
 pipewire = ["dep:pipewire"]
 # The diagnostic probe is not a shipped binary. Its bin and tests need this
 # feature so `cargo build --release` and the default test run do not emit or

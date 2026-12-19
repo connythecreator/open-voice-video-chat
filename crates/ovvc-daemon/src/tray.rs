@@ -72,11 +72,16 @@ mod enabled {
         /// Start the GUI against this daemon. If the binary cannot be found or
         /// spawned, the menu item is a no-op apart from a log line.
         fn open_gui(&self) {
-            let binary = match &self.gui_binary {
-                Some(path) => path.clone(),
+            let (binary, via_front_door) = match &self.gui_binary {
+                Some(path) => (path.clone(), false),
                 None => default_gui_binary(),
             };
-            match Command::new(&binary)
+            let mut command = Command::new(&binary);
+            // A one-file install re-enters the same binary with the gui word.
+            if via_front_door {
+                command.arg("gui");
+            }
+            match command
                 .arg("--data-dir")
                 .arg(&self.data_dir)
                 .arg("--endpoint")
@@ -101,7 +106,7 @@ mod enabled {
         }
 
         fn title(&self) -> String {
-            format!("ovvc-daemon {}", env!("CARGO_PKG_VERSION"))
+            "OVVC".to_string()
         }
 
         fn icon_name(&self) -> String {
@@ -152,15 +157,24 @@ mod enabled {
 
     /// Resolve the GUI binary when the daemon was not given one: a sibling of
     /// this executable, then `ovvc-gui` on `PATH`.
-    fn default_gui_binary() -> PathBuf {
+    fn default_gui_binary() -> (PathBuf, bool) {
         if let Some(sibling) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|parent| parent.join("ovvc-gui")))
             .filter(|path| path.is_file())
         {
-            return sibling;
+            return (sibling, false);
         }
-        PathBuf::from("ovvc-gui")
+        // A one-file install: this is the multi-call front door.
+        if let Ok(exe) = std::env::current_exe()
+            && exe
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("ovvc"))
+        {
+            return (exe, true);
+        }
+        (PathBuf::from("ovvc-gui"), false)
     }
 
     /// Create the tray in a background task and keep the handle alive for the
@@ -287,10 +301,7 @@ mod enabled {
         fn the_tray_advertises_the_daemon_identity() {
             let tray = tray(0);
             assert_eq!(ksni::Tray::id(&tray), "ovvc-daemon");
-            assert_eq!(
-                ksni::Tray::title(&tray),
-                format!("ovvc-daemon {}", env!("CARGO_PKG_VERSION"))
-            );
+            assert_eq!(ksni::Tray::title(&tray), "OVVC");
             assert_eq!(ksni::Tray::icon_name(&tray), "ovvc");
         }
 
@@ -311,7 +322,9 @@ mod enabled {
                 assert_eq!(&icon.data[0..4], &[0xff, 0x08, 0x0c, 0x09]);
                 let accent = icon
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[1] == 0x5c && pixel[2] == 0xff && pixel[3] == 0x8a);
                 assert!(accent, "{}px mark has no accent pixels", icon.width);
             }
@@ -320,7 +333,9 @@ mod enabled {
         #[test]
         fn a_configured_gui_binary_is_used_and_spawn_failures_are_reported() {
             // No configured binary resolves the sibling or PATH entry.
-            assert!(default_gui_binary().to_string_lossy().ends_with("ovvc-gui"));
+            let (binary, via_front_door) = default_gui_binary();
+            assert!(binary.to_string_lossy().ends_with("ovvc-gui"));
+            assert!(!via_front_door);
 
             let mut tray = tray(0);
             tray.gui_binary = Some(PathBuf::from("/bin/true"));

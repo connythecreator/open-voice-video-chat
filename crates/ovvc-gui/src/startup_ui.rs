@@ -334,11 +334,16 @@ fn draw_log(ui: &mut egui::Ui, startup: &Startup, height: f32, t: &theme::Palett
                 crate::startup::Tone::Error => (t.red, t.red),
                 crate::startup::Tone::Info => (t.muted, t.text),
             };
+            let message = if entry.count > 1 {
+                format!("{}  ×{}", entry.message, entry.count)
+            } else {
+                entry.message.clone()
+            };
             widgets::log_row(
                 ui,
                 &entry.at,
                 entry.stage,
-                &entry.message,
+                &message,
                 tag_color,
                 message_color,
                 t,
@@ -500,7 +505,7 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
             {
                 format!("syncing commune {}", guild.name)
             } else {
-                "attaching to the daemon".to_string()
+                "starting up".to_string()
             };
             // The expanded frame names the channel count; the compact frame
             // leaves it out, matching the design.
@@ -512,7 +517,7 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
         }
         StageState::Done(_) => "syncing direct messages".to_string(),
         StageState::Failed(_) => "startup stopped".to_string(),
-        StageState::Pending => "attaching to the daemon".to_string(),
+        StageState::Pending => "starting up".to_string(),
     }
 }
 

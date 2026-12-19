@@ -9,13 +9,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ovvc_core::{ChannelId, GuildId};
 use ovvc_ipc::VideoSourceKind;
 use ovvc_video::{
-    AutoEncoder, FfmpegSettings, ScreenSettings, ScreenStopper, VideoEncoder, VideoPipeline,
-    VideoSource, open_screen_with_stopper,
+    AutoEncoder, CameraSettings, FfmpegSettings, ScreenSettings, ScreenStopper, VideoEncoder,
+    VideoPipeline, VideoSource, open_screen_with_stopper,
 };
+
+/// How many encoded units this service will let wait for the daemon pump.
+///
+/// The event channel is deeper than this so control events are never lost, but
+/// video must not fill it: a deep FIFO turns a slow consumer into seconds of
+/// stale pictures (at 15 fps, 64 units is more than four seconds). When this
+/// many are already queued the capture thread idles, which stops feeding the
+/// encoder so its own small input queue drops *capture* frames. Dropping before
+/// the encoder keeps VP9 inter-frame references intact; dropping encoded units
+/// downstream would not.
+const MAX_QUEUED_VIDEO_UNITS: usize = 2;
+
+/// How long to idle while the pump is behind before rechecking.
+const QUEUE_BACKOFF: Duration = Duration::from_millis(2);
 
 /// Everything the capture thread needs.
 #[derive(Debug, Clone)]
@@ -24,6 +39,8 @@ pub struct VideoServiceConfig {
     pub channel_id: ChannelId,
     pub source: VideoSourceKind,
     pub camera_index: usize,
+    /// Requested camera size and rate; the backend reports what it chose.
+    pub camera: CameraSettings,
     pub screen: ScreenSettings,
     pub keyframe_interval: u64,
     pub encoder: FfmpegSettings,
@@ -39,6 +56,8 @@ pub enum VideoServiceEvent {
         frame_rate_num: u32,
         frame_rate_den: u32,
         backend: String,
+        /// The encoder that actually ran, including a software fallback.
+        encoder: String,
     },
     Unit {
         timestamp_ms: u64,
@@ -137,6 +156,7 @@ fn run(
     let encoder =
         AutoEncoder::select(&info, &encoder_settings).map_err(|error| error.to_string())?;
     let backend = encoder.backend().to_string();
+    let encoder_name = encoder.detail().to_string();
     let mut pipeline =
         VideoPipeline::new(source, encoder).with_keyframe_interval(config.keyframe_interval.max(1));
     send(
@@ -148,6 +168,7 @@ fn run(
             frame_rate_num: info.frame_rate_num,
             frame_rate_den: info.frame_rate_den,
             backend,
+            encoder: encoder_name,
         },
     )?;
     let mut last_latency_ms = 0u64;
@@ -157,6 +178,16 @@ fn run(
         }
         if keyframe.swap(false, Ordering::Relaxed) {
             pipeline.force_keyframe();
+        }
+        // Never let the transport's backlog grow into stale pictures. Idling
+        // here backpressures the encoder's small input queue instead.
+        if events.is_closed() {
+            break;
+        }
+        let queued = events.max_capacity().saturating_sub(events.capacity());
+        if queued >= MAX_QUEUED_VIDEO_UNITS {
+            thread::sleep(QUEUE_BACKOFF);
+            continue;
         }
         match pipeline.next_packet() {
             Ok(Some(packet)) => {
@@ -201,17 +232,27 @@ fn open_source(
 fn open_camera(
     config: &VideoServiceConfig,
 ) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
-    let camera =
-        ovvc_video::V4l2Camera::open(config.camera_index).map_err(|error| error.to_string())?;
+    let camera = ovvc_video::V4l2Camera::open_with(config.camera_index, config.camera)
+        .map_err(|error| error.to_string())?;
     Ok((Box::new(camera), None))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+#[cfg(windows)]
+fn open_camera(
+    config: &VideoServiceConfig,
+) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
+    let camera = ovvc_video::MediaFoundationCamera::open_with(config.camera_index, config.camera)
+        .map_err(|error| error.to_string())?;
+    Ok((Box::new(camera), None))
+}
+
+#[cfg(not(any(all(target_os = "linux", feature = "v4l2"), windows)))]
 fn open_camera(
     config: &VideoServiceConfig,
 ) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
     Err(format!(
-        "this daemon build has no camera backend for camera {}; rebuild with --features v4l2",
+        "this daemon build has no camera backend for camera {}; rebuild with the \
+         platform camera feature",
         config.camera_index
     ))
 }

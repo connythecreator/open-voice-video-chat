@@ -5,8 +5,12 @@
 //! bounded queue and drains whatever access units are already finished; a
 //! writer thread feeds FFmpeg's stdin, a reader thread parses IVF frames from
 //! its stdout, and a stderr thread keeps diagnostics off the pipe. When the
-//! queue is full the newest frame is dropped, which bounds the latency added to
-//! the call instead of letting it grow without limit.
+//! queue is full the oldest waiting frame goes and the newest replaces it, so
+//! the encoder always works on the freshest picture and the delay a caller can
+//! inherit stays bounded by one queue slot instead of growing into a stale
+//! backlog. Frames are dropped before the encoder, never after: VP9 predicts
+//! from the previously encoded frame, and a capture frame the encoder never saw
+//! cannot break a reference the bitstream already relies on.
 //!
 //! The process is fed raw I420 and asked for VP9 in IVF framing by default;
 //! `libvpx-vp9` is realtime capable and is the codec the str0m RTP path can
@@ -20,10 +24,15 @@
 //! the frame the pipeline happens to hold.
 //!
 //! The `keyframe` argument is a request, not a command. Rawvideo input carries
-//! no per-frame keyframe signal, so FFmpeg keys on its own `-g` schedule. The
-//! reader parses each AV1 frame's OBU header, so the flag on the returned unit
-//! is the encoder's actual frame type. Honouring a keyframe request still needs
-//! a worker restart or a control channel, which belongs with the RTC path.
+//! no per-frame keyframe signal, so FFmpeg keys on its own `-g` schedule, and
+//! [`FfmpegEncoder::new`] holds that schedule to at most one second of frames
+//! no matter what the caller asks for. That caps the wait after a lost frame at
+//! about a second. Keying on one exact frame needs a control channel the
+//! pipe does not have: restarting the subprocess would write a second IVF
+//! header into the stream, and FFmpeg exposes no way to retime `-g` on a
+//! running encoder. Exact forcing therefore belongs with a direct libvpx
+//! encoder, not with this subprocess. The reader parses each AV1 frame's OBU
+//! header, so the flag on the returned unit is the encoder's actual frame type.
 //!
 //! Timestamps are paired with output frames in input order, one packet per
 //! frame. That holds for the software encoders this crate selects, which do not
@@ -37,8 +46,8 @@ use std::collections::VecDeque;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -60,9 +69,17 @@ pub struct FfmpegSettings {
     pub preset: String,
     /// Constant quality, passed as `-crf` for the libavcodec encoders.
     pub crf: u32,
+    /// Optional bitrate ceiling in kbps. `0` keeps constant-quality mode.
+    /// A positive value passes `-b:v`/`-maxrate` and, for libvpx, keeps the CRF
+    /// as a constrained-quality floor.
+    pub bitrate_kbps: u32,
     /// Maximum frames between keyframes.
+    ///
+    /// This is a ceiling. [`FfmpegEncoder::new`] clamps it to one second of
+    /// frames, so a lost frame costs at most a second of recovery.
     pub keyframe_interval: u64,
-    /// How many frames may wait for the worker before new frames are dropped.
+    /// How many frames may wait for the worker. Frames beyond this displace the
+    /// oldest waiting one, so the queue never grows stale.
     pub queue_depth: usize,
     /// Extra arguments for a hardware encoder, inserted before the output.
     pub extra_args: Vec<String>,
@@ -77,8 +94,14 @@ impl Default for FfmpegSettings {
             codec: "libvpx-vp9".to_string(),
             preset: "8".to_string(),
             crf: 35,
+            bitrate_kbps: 0,
             keyframe_interval: 60,
-            queue_depth: 2,
+            // One slot: the encoder is the slow stage, so a second waiting
+            // frame only buys a staler picture. The ignored latency harness
+            // measures the same p50 and p95 at depth 1 and depth 2 from 720p15
+            // to 1080p60, with no drops at either, so the tighter bound costs
+            // nothing that was measured.
+            queue_depth: 1,
             extra_args: Vec::new(),
         }
     }
@@ -95,9 +118,116 @@ struct TimedFrame {
     enqueued: Instant,
 }
 
+/// The encoder's input queue.
+///
+/// A `sync_channel` would have to refuse the newest frame, which leaves a stale
+/// frame ahead of it. Instead the queue keeps the newest `capacity` frames and
+/// pops the oldest first, so the worker always encodes the freshest picture
+/// available while the caller never blocks.
+struct FrameQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+struct QueueState {
+    jobs: VecDeque<FrameJob>,
+    capacity: usize,
+    closed: bool,
+}
+
+/// What happened to a frame offered to a [`FrameQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushResult {
+    /// Queued, and no waiting frame was displaced.
+    Queued,
+    /// Queued, and the oldest waiting frame was dropped to make room.
+    DroppedOldest,
+    /// The worker has stopped taking frames.
+    Closed,
+}
+
+impl FrameQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                capacity: capacity.max(1),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Lock the state, ignoring poisoning: a panic in the writer must not stop
+    /// the reader from finishing the frames already in hand.
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push(&self, job: FrameJob) -> PushResult {
+        let mut state = self.lock();
+        if state.closed {
+            return PushResult::Closed;
+        }
+        let mut displaced = false;
+        while state.jobs.len() >= state.capacity {
+            state.jobs.pop_front();
+            displaced = true;
+        }
+        state.jobs.push_back(job);
+        self.ready.notify_one();
+        if displaced {
+            PushResult::DroppedOldest
+        } else {
+            PushResult::Queued
+        }
+    }
+
+    /// Take the oldest queued frame, waiting for one while the worker runs.
+    /// Returns `None` once the queue is closed and drained.
+    fn pop(&self) -> Option<FrameJob> {
+        let mut state = self.lock();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// The GOP the worker actually runs with, in frames.
+///
+/// The caller's `keyframe_interval` is a ceiling, not a schedule. Recovery
+/// after a lost frame costs up to one GOP, so a longer GOP is not worth the
+/// bitrate it saves on a call that drops frames. The clamp is computed from the
+/// source rate rather than assumed to be 30 fps, and never falls below one
+/// frame.
+fn gop_frames(info: &SourceInfo, settings: &FfmpegSettings) -> u64 {
+    let numerator = u64::from(info.frame_rate_num.max(1));
+    let denominator = u64::from(info.frame_rate_den.max(1));
+    // ceil(fps) keeps a fractional rate such as 29.97 within one second.
+    let one_second = numerator.div_ceil(denominator).max(1);
+    settings.keyframe_interval.max(1).min(one_second)
+}
+
 /// The out-of-line FFmpeg encoder.
 pub struct FfmpegEncoder {
-    frames: Option<SyncSender<FrameJob>>,
+    frames: Option<Arc<FrameQueue>>,
     packets: Receiver<EncodedUnit>,
     errors: Receiver<String>,
     stats: Arc<Mutex<EncoderStats>>,
@@ -108,6 +238,8 @@ pub struct FfmpegEncoder {
     waiter: Option<JoinHandle<()>>,
     exit: Option<Receiver<()>>,
     settings: FfmpegSettings,
+    /// The GOP the worker actually runs with, after the one-second clamp.
+    gop: u64,
 }
 
 impl FfmpegEncoder {
@@ -118,6 +250,7 @@ impl FfmpegEncoder {
                 height: info.height,
             });
         }
+        let gop = gop_frames(info, &settings);
         let mut args = vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
@@ -151,9 +284,43 @@ impl FfmpegEncoder {
             args.push("-lag-in-frames".to_string());
             args.push("0".to_string());
             args.push("-b:v".to_string());
-            args.push("0".to_string());
+            args.push(if settings.bitrate_kbps > 0 {
+                format!("{}k", settings.bitrate_kbps)
+            } else {
+                "0".to_string()
+            });
             args.push("-crf".to_string());
             args.push(settings.crf.to_string());
+            // Screen capture is what this encoder is for, and libvpx's
+            // screen-content mode drops motion-search work that desktop frames
+            // do not need. Both of these were checked against the libvpx-vp9
+            // in ffmpeg 8.0, which accepts them and still emits one packet per
+            // frame with `-lag-in-frames 0`.
+            args.push("-tune-content".to_string());
+            args.push("screen".to_string());
+            args.push("-flags".to_string());
+            args.push("+low_delay".to_string());
+        } else if settings.codec == "libx264" || settings.codec == "libx265" {
+            // Zero-latency tuning plus an explicit fixed GOP: no B-frames to
+            // hold packets back, no scene-cut keyframe early, and a keyframe
+            // never closer than the clamped interval. The IVF muxer this pipe
+            // writes only accepts VP8, VP9 and AV1, so these encoders still
+            // cannot be the wire codec; the flags are here so switching the
+            // muxer later does not become a latency regression. Both encoders
+            // accept every flag here (checked with ffmpeg 8.0 against matroska
+            // output).
+            args.push("-preset".to_string());
+            args.push(settings.preset.clone());
+            args.push("-crf".to_string());
+            args.push(settings.crf.to_string());
+            args.push("-tune".to_string());
+            args.push("zerolatency".to_string());
+            args.push("-keyint_min".to_string());
+            args.push(gop.to_string());
+            args.push("-sc_threshold".to_string());
+            args.push("0".to_string());
+            args.push("-bf".to_string());
+            args.push("0".to_string());
         } else if settings.codec.starts_with("lib") {
             args.push("-preset".to_string());
             args.push(settings.preset.clone());
@@ -164,8 +331,18 @@ impl FfmpegEncoder {
             args.push("-svtav1-params".to_string());
             args.push("pred-struct=1".to_string());
         }
+        if settings.bitrate_kbps > 0 && settings.codec != "libvpx-vp9" {
+            // A ceiling for weak links. Two seconds of buffer bounds the
+            // burst without adding encoder latency.
+            args.push("-b:v".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps));
+            args.push("-maxrate".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps));
+            args.push("-bufsize".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps.saturating_mul(2)));
+        }
         args.push("-g".to_string());
-        args.push(settings.keyframe_interval.max(1).to_string());
+        args.push(gop.to_string());
         args.extend(settings.extra_args.iter().cloned());
         args.push("-f".to_string());
         args.push("ivf".to_string());
@@ -195,7 +372,7 @@ impl FfmpegEncoder {
         };
         let child = Arc::new(Mutex::new(Some(child)));
 
-        let (frame_tx, frame_rx) = sync_channel::<FrameJob>(settings.queue_depth.max(1));
+        let frame_queue = Arc::new(FrameQueue::new(settings.queue_depth));
         let (packet_tx, packet_rx) = channel::<EncodedUnit>();
         let (error_tx, error_rx) = channel::<String>();
         let (diagnostics_tx, diagnostics_rx) = channel::<String>();
@@ -211,14 +388,15 @@ impl FfmpegEncoder {
         });
 
         let writer_times = times.clone();
+        let writer_queue = Arc::clone(&frame_queue);
         let writer_thread = thread::spawn(move || {
             let mut stdin = stdin;
-            for job in frame_rx {
+            while let Some(job) = writer_queue.pop() {
                 // Record the timestamp before the write: FFmpeg can produce a
                 // packet as soon as it reads the frame, and the reader must
                 // already find this frame's timestamp waiting for it.
-                if let Ok(mut queue) = writer_times.lock() {
-                    queue.push_back(TimedFrame {
+                if let Ok(mut pending) = writer_times.lock() {
+                    pending.push_back(TimedFrame {
                         timestamp_us: job.timestamp_us,
                         enqueued: job.enqueued,
                     });
@@ -227,7 +405,10 @@ impl FfmpegEncoder {
                     break;
                 }
             }
-            // Dropping stdin closes FFmpeg's input and lets it flush.
+            // Close the queue so a caller learns the worker is gone instead of
+            // offering frames nobody will read. Dropping stdin then closes
+            // FFmpeg's input and lets it flush.
+            writer_queue.close();
         });
 
         let reader_times = times.clone();
@@ -297,7 +478,7 @@ impl FfmpegEncoder {
         });
 
         Ok(Self {
-            frames: Some(frame_tx),
+            frames: Some(frame_queue),
             packets: packet_rx,
             errors: error_rx,
             stats,
@@ -308,12 +489,18 @@ impl FfmpegEncoder {
             waiter: Some(waiter_thread),
             exit: Some(exit_rx),
             settings,
+            gop,
         })
     }
 
     /// The command that was run, for logging and bug reports.
     pub fn command(&self) -> String {
         format!("{} ({})", self.settings.binary, self.settings.codec)
+    }
+
+    /// The GOP the worker runs with, after the one-second clamp.
+    pub fn gop(&self) -> u64 {
+        self.gop
     }
 
     fn drain(&self) -> Vec<EncodedUnit> {
@@ -335,7 +522,9 @@ impl FfmpegEncoder {
     /// finish within `grace`. Always joins every helper thread, so a stuck
     /// child or a broken stdout pipe cannot freeze the caller.
     fn finish(&mut self, grace: Duration) {
-        self.frames.take();
+        if let Some(frames) = self.frames.take() {
+            frames.close();
+        }
         if let Some(exit) = self.exit.as_ref() {
             let _ = exit.recv_timeout(grace);
         }
@@ -408,18 +597,17 @@ impl VideoEncoder for FfmpegEncoder {
                 timestamp_us: frame.timestamp_us,
                 enqueued: Instant::now(),
             };
-            match frames.try_send(job) {
-                Ok(()) => {
+            let pushed = frames.push(job);
+            match pushed {
+                PushResult::Queued | PushResult::DroppedOldest => {
                     if let Ok(mut stats) = self.stats.lock() {
                         stats.submitted = stats.submitted.saturating_add(1);
+                        if pushed == PushResult::DroppedOldest {
+                            stats.dropped = stats.dropped.saturating_add(1);
+                        }
                     }
                 }
-                Err(TrySendError::Full(_)) => {
-                    if let Ok(mut stats) = self.stats.lock() {
-                        stats.dropped = stats.dropped.saturating_add(1);
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => {
+                PushResult::Closed => {
                     // The writer has given up. FFmpeg's own diagnostic is more
                     // useful than the channel state, so give the reader a
                     // moment to deliver it.
@@ -501,6 +689,10 @@ fn read_ivf<R: Read>(
     // The IVF fourcc names the bitstream inside each frame: VP90 or VP80 for
     // VP9/VP8, AV01 for AV1. The keyframe bit lives in a different place.
     let fourcc = [header[8], header[9], header[10], header[11]];
+    // The recent enqueue-to-packet latencies. `last_latency_ms` jitters by one
+    // frame interval; the median over a short window is the figure a caller can
+    // act on, such as a playback delay.
+    let mut recent: VecDeque<u64> = VecDeque::with_capacity(LATENCY_WINDOW);
     loop {
         let mut size = [0u8; 4];
         let mut filled = 0;
@@ -548,9 +740,14 @@ fn read_ivf<R: Read>(
             }
         };
         let latency_ms = enqueued.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        recent.push_back(latency_ms);
+        if recent.len() > LATENCY_WINDOW {
+            recent.pop_front();
+        }
         if let Ok(mut stats) = stats.lock() {
             stats.encoded = stats.encoded.saturating_add(1);
             stats.last_latency_ms = latency_ms;
+            stats.p50_latency_ms = latency_p50(&recent);
             stats.max_latency_ms = stats.max_latency_ms.max(latency_ms);
         }
         let unit = EncodedUnit {
@@ -562,6 +759,22 @@ fn read_ivf<R: Read>(
             return Ok(());
         }
     }
+}
+
+/// How many recent encoder latencies the median is taken over.
+const LATENCY_WINDOW: usize = 32;
+
+/// The median of a short latency window.
+///
+/// The upper of the two middle samples is used for an even-length window, so
+/// the figure never understates the wait. An empty window is zero.
+fn latency_p50(window: &VecDeque<u64>) -> u64 {
+    if window.is_empty() {
+        return 0;
+    }
+    let mut values: Vec<u64> = window.iter().copied().collect();
+    values.sort_unstable();
+    values[values.len() / 2]
 }
 
 /// Whether an IVF frame is a VP9 key frame.
@@ -690,6 +903,22 @@ impl AutoEncoder {
         } else {
             format!("{} has no {} encoder", settings.binary, settings.codec)
         };
+        // A hardware encoder that cannot start must not drop the call to a
+        // different wire codec. Retry the software VP9 encoder that the video
+        // transport actually carries before considering the AV1 fallback.
+        if settings.codec != "libvpx-vp9" {
+            let mut software = settings.clone();
+            software.codec = "libvpx-vp9".to_string();
+            software.extra_args.clear();
+            if ffmpeg_supports_encoder(&software.binary, &software.codec)
+                && let Ok(encoder) = FfmpegEncoder::new(info, software)
+            {
+                return Ok(Self {
+                    inner: Box::new(encoder),
+                    detail: format!("ffmpeg libvpx-vp9 ({reason})"),
+                });
+            }
+        }
         let (inner, backend) = pure_fallback(info, settings)?;
         Ok(Self {
             inner,
@@ -756,11 +985,28 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        FfmpegEncoder, FfmpegSettings, TimedFrame, av1_keyframe, ffmpeg_supports_encoder, read_ivf,
-        vp9_keyframe,
+        FfmpegEncoder, FfmpegSettings, FrameJob, FrameQueue, PushResult, TimedFrame, av1_keyframe,
+        ffmpeg_supports_encoder, gop_frames, latency_p50, read_ivf, vp9_keyframe,
     };
+    use crate::Result;
+    use crate::frame::{PixelFormat, VideoFrame};
     use crate::pipeline::{EncoderStats, VideoEncoder, VideoPipeline};
-    use crate::source::{SyntheticSource, VideoSource};
+    use crate::source::{SourceInfo, SyntheticSource, VideoSource};
+
+    fn frame_job(timestamp_us: u64) -> FrameJob {
+        FrameJob {
+            data: vec![0; 4],
+            timestamp_us,
+            enqueued: Instant::now(),
+        }
+    }
+
+    fn info_at_frame_rate(numerator: u32, denominator: u32) -> SourceInfo {
+        let mut info = *SyntheticSource::camera(2, 2).info();
+        info.frame_rate_num = numerator;
+        info.frame_rate_den = denominator;
+        info
+    }
 
     fn ivf_bytes_with(fourcc: &[u8; 4], frames: &[(u64, &[u8])]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -963,7 +1209,375 @@ mod tests {
         let settings = FfmpegSettings::default();
         assert_eq!(settings.codec, "libvpx-vp9");
         assert_eq!(settings.preset, "8");
-        assert_eq!(settings.queue_depth, 2);
+        assert_eq!(settings.queue_depth, 1);
         assert_eq!(settings.crf, 35);
+    }
+
+    #[test]
+    fn the_gop_is_clamped_to_one_second_of_frames() {
+        let default = FfmpegSettings::default();
+        // A one-second GOP caps recovery after a lost frame at about a second.
+        assert_eq!(gop_frames(&info_at_frame_rate(15, 1), &default), 15);
+        assert_eq!(gop_frames(&info_at_frame_rate(30, 1), &default), 30);
+        // 29.97 rounds up, so the GOP is never longer than a second.
+        assert_eq!(gop_frames(&info_at_frame_rate(30_000, 1_001), &default), 30);
+        assert_eq!(gop_frames(&info_at_frame_rate(60, 1), &default), 60);
+        // The caller's interval stays a ceiling: a shorter request is kept.
+        let short = FfmpegSettings {
+            keyframe_interval: 5,
+            ..FfmpegSettings::default()
+        };
+        assert_eq!(gop_frames(&info_at_frame_rate(30, 1), &short), 5);
+        let one = FfmpegSettings {
+            keyframe_interval: 1,
+            ..FfmpegSettings::default()
+        };
+        assert_eq!(gop_frames(&info_at_frame_rate(30, 1), &one), 1);
+        // Zero is not a schedule; it must not become `-g 0`.
+        let zero = FfmpegSettings {
+            keyframe_interval: 0,
+            ..FfmpegSettings::default()
+        };
+        assert_eq!(gop_frames(&info_at_frame_rate(30, 1), &zero), 1);
+        // A rate with a zero denominator must not divide by zero.
+        assert_eq!(gop_frames(&info_at_frame_rate(30, 0), &default), 30);
+    }
+
+    #[test]
+    fn a_spawned_encoder_uses_a_one_second_gop() {
+        let settings = FfmpegSettings {
+            keyframe_interval: 60,
+            // The loop below feeds frames as fast as it can; a deep queue keeps
+            // the drop policy out of a test about GOP placement.
+            queue_depth: 30,
+            ..FfmpegSettings::default()
+        };
+        if !ffmpeg_supports_encoder(&settings.binary, &settings.codec) {
+            eprintln!("skipping: ffmpeg does not provide {}", settings.codec);
+            return;
+        }
+        let mut source = SyntheticSource::camera(320, 240)
+            .with_frames(30)
+            .with_frame_rate(15, 1);
+        let info = *source.info();
+        let mut encoder = FfmpegEncoder::new(&info, settings).expect("start the ffmpeg worker");
+        // The daemon asks for 60 at 15 fps; the worker must run a 15 frame GOP.
+        assert_eq!(encoder.gop(), 15);
+        // And the bitstream must agree: two seconds of frames key twice.
+        let mut keyframes = Vec::new();
+        let mut packets = 0u64;
+        for index in 0..30 {
+            let frame = source
+                .next_frame()
+                .expect("a frame")
+                .expect("a frame")
+                .to_i420()
+                .expect("i420");
+            for unit in encoder.encode(&frame, index == 0).expect("encode") {
+                if unit.keyframe {
+                    keyframes.push(packets);
+                }
+                packets += 1;
+            }
+        }
+        for unit in encoder.flush().expect("flush") {
+            if unit.keyframe {
+                keyframes.push(packets);
+            }
+            packets += 1;
+        }
+        assert_eq!(packets, 30, "one packet per frame");
+        assert_eq!(keyframes, vec![0, 15], "the GOP must be one second");
+    }
+
+    #[test]
+    fn the_input_queue_keeps_the_newest_frames_and_drops_the_oldest() {
+        let queue = FrameQueue::new(2);
+        assert_eq!(queue.push(frame_job(1)), PushResult::Queued);
+        assert_eq!(queue.push(frame_job(2)), PushResult::Queued);
+        // A third frame must not sit behind two stale ones.
+        assert_eq!(queue.push(frame_job(3)), PushResult::DroppedOldest);
+        queue.close();
+        assert_eq!(queue.pop().map(|job| job.timestamp_us), Some(2));
+        assert_eq!(queue.pop().map(|job| job.timestamp_us), Some(3));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_depth_one_queue_holds_only_the_latest_frame() {
+        let queue = FrameQueue::new(1);
+        assert_eq!(queue.push(frame_job(1)), PushResult::Queued);
+        assert_eq!(queue.push(frame_job(2)), PushResult::DroppedOldest);
+        queue.close();
+        assert_eq!(queue.pop().map(|job| job.timestamp_us), Some(2));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_closed_queue_refuses_frames() {
+        let queue = FrameQueue::new(1);
+        queue.close();
+        assert_eq!(queue.push(frame_job(1)), PushResult::Closed);
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_zero_depth_queue_still_holds_one_frame() {
+        let queue = FrameQueue::new(0);
+        assert_eq!(queue.push(frame_job(7)), PushResult::Queued);
+        queue.close();
+        assert_eq!(queue.pop().map(|job| job.timestamp_us), Some(7));
+    }
+
+    #[test]
+    fn the_latency_median_is_the_middle_sample() {
+        assert_eq!(latency_p50(&VecDeque::new()), 0);
+        assert_eq!(latency_p50(&VecDeque::from(vec![7])), 7);
+        assert_eq!(latency_p50(&VecDeque::from(vec![9, 1, 5])), 5);
+        // An even window takes the upper middle, so it never understates.
+        assert_eq!(latency_p50(&VecDeque::from(vec![1, 2, 3, 4])), 3);
+    }
+
+    #[test]
+    fn the_reader_reports_a_latency_median_and_maximum() {
+        let bytes = ivf_bytes_with(b"VP90", &[(0, &[0x82]), (1, &[0x86])]);
+        let long_ago = Instant::now()
+            .checked_sub(std::time::Duration::from_millis(40))
+            .expect("clock");
+        let times = Mutex::new(VecDeque::from(vec![
+            TimedFrame {
+                timestamp_us: 10,
+                enqueued: long_ago,
+            },
+            TimedFrame {
+                timestamp_us: 20,
+                enqueued: Instant::now(),
+            },
+        ]));
+        let stats = Mutex::new(EncoderStats::default());
+        let saw = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        read_ivf(&mut &bytes[..], &tx, &times, &stats, &saw).expect("parse");
+        drop(tx);
+        assert_eq!(rx.iter().count(), 2);
+        let stats = stats.lock().expect("stats");
+        assert!(stats.p50_latency_ms >= 40, "{stats:?}");
+        assert!(stats.max_latency_ms >= 40, "{stats:?}");
+        assert_eq!(stats.encoded, 2);
+    }
+
+    /// A high-entropy source: every frame is fresh noise, so VP9 cannot skip or
+    /// predict it and the worker falls behind at a realistic rate. The plane is
+    /// built once and rolled, which keeps the source itself cheap.
+    struct NoiseSource {
+        info: SourceInfo,
+        plane: Vec<u8>,
+        frame: u64,
+        max_frames: u64,
+    }
+
+    impl NoiseSource {
+        fn new(width: u32, height: u32, fps: u32, frames: u64) -> Self {
+            let mut info = *SyntheticSource::camera(width, height).info();
+            info.frame_rate_num = fps;
+            info.frame_rate_den = 1;
+            let luma = width as usize * height as usize;
+            let chroma = luma / 4;
+            let mut plane = vec![0u8; luma + 2 * chroma];
+            // xorshift64*: deterministic and cheap.
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            for value in plane[..luma].iter_mut() {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                *value = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+            }
+            plane[luma..].fill(128);
+            Self {
+                info,
+                plane,
+                frame: 0,
+                max_frames: frames,
+            }
+        }
+    }
+
+    impl VideoSource for NoiseSource {
+        fn info(&self) -> &SourceInfo {
+            &self.info
+        }
+
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+            if self.frame >= self.max_frames {
+                return Ok(None);
+            }
+            let luma = self.info.width as usize * self.info.height as usize;
+            let mut data = self.plane.clone();
+            // Roll the noise so consecutive frames share nothing.
+            data[..luma].rotate_left((self.frame as usize * 4093) % luma.max(1));
+            let timestamp_us =
+                self.frame.saturating_mul(1_000_000) / u64::from(self.info.frame_rate_num.max(1));
+            self.frame = self.frame.saturating_add(1);
+            Ok(Some(VideoFrame::new(
+                self.info.width,
+                self.info.height,
+                PixelFormat::I420,
+                data,
+                timestamp_us,
+            )?))
+        }
+    }
+
+    /// One latency-harness run: a rate and the kind of content to encode.
+    struct Scenario {
+        label: &'static str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        frames: u64,
+        noise: bool,
+    }
+
+    /// Measure enqueue-to-packet latency of the real FFmpeg worker.
+    ///
+    /// Ignored because it runs in real time and needs a real libvpx-vp9. It
+    /// pushes the same content through queue depths 1 and 2 at rates where the
+    /// worker keeps up and where it falls behind, so the smaller queue is a
+    /// measurement rather than a guess:
+    ///
+    /// ```text
+    /// cargo test -p ovvc-video --lib encoder_latency -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measurement harness; runs in real time and needs ffmpeg with libvpx-vp9"]
+    fn encoder_latency_across_queue_depths() {
+        let base = FfmpegSettings::default();
+        if !ffmpeg_supports_encoder(&base.binary, &base.codec) {
+            eprintln!("skipping: ffmpeg does not provide {}", base.codec);
+            return;
+        }
+        let scenarios = [
+            Scenario {
+                label: "screen",
+                width: 1280,
+                height: 720,
+                fps: 15,
+                frames: 90,
+                noise: false,
+            },
+            Scenario {
+                label: "screen",
+                width: 1920,
+                height: 1080,
+                fps: 15,
+                frames: 45,
+                noise: false,
+            },
+            Scenario {
+                label: "screen",
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                frames: 120,
+                noise: false,
+            },
+            Scenario {
+                label: "noise",
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                frames: 120,
+                noise: true,
+            },
+        ];
+        for scenario in &scenarios {
+            for depth in [1usize, 2] {
+                let settings = FfmpegSettings {
+                    queue_depth: depth,
+                    ..base.clone()
+                };
+                let (p50, p95, max, stats) = measure_encoder_latency(settings, scenario);
+                println!(
+                    "{} {}x{} {}fps queue_depth={depth}: n={} dropped={} \
+                     p50={p50:.1}ms p95={p95:.1}ms max={max:.1}ms",
+                    scenario.label,
+                    scenario.width,
+                    scenario.height,
+                    scenario.fps,
+                    stats.encoded,
+                    stats.dropped
+                );
+            }
+        }
+    }
+
+    /// Feed a paced source to a real worker and collect the enqueue-to-packet
+    /// time of every unit that comes back.
+    ///
+    /// The sample is the worker's own figure: `EncoderStats::last_latency_ms`
+    /// is taken by the reader thread the moment a packet leaves FFmpeg, so it
+    /// excludes the caller's drain interval and measures the encoder alone.
+    fn measure_encoder_latency(
+        settings: FfmpegSettings,
+        scenario: &Scenario,
+    ) -> (f64, f64, f64, EncoderStats) {
+        use std::time::Duration;
+
+        let mut source: Box<dyn VideoSource> = if scenario.noise {
+            Box::new(NoiseSource::new(
+                scenario.width,
+                scenario.height,
+                scenario.fps,
+                scenario.frames,
+            ))
+        } else {
+            Box::new(
+                SyntheticSource::screen(scenario.width, scenario.height)
+                    .with_frames(scenario.frames)
+                    .with_frame_rate(scenario.fps, 1),
+            )
+        };
+        let info = *source.info();
+        let mut encoder = FfmpegEncoder::new(&info, settings).expect("start the ffmpeg worker");
+        let pace = Duration::from_secs_f64(1.0 / f64::from(scenario.fps));
+        let started = Instant::now();
+        let mut latencies: Vec<f64> = Vec::new();
+        let mut index = 0u64;
+        let keyframe_every = u64::from(scenario.fps);
+        while let Some(frame) = source.next_frame().expect("a frame") {
+            let i420 = frame.to_i420().expect("i420");
+            let units = encoder
+                .encode(&i420, index.is_multiple_of(keyframe_every))
+                .expect("encode");
+            // `read_ivf` sets `last_latency_ms` before it hands a unit over,
+            // so each unit drained here is paired with its own figure.
+            let last = encoder.stats().last_latency_ms;
+            for _ in 0..units.len() {
+                latencies.push(last as f64);
+            }
+            index += 1;
+            // Pace the source in real time, like a capture device would.
+            let due = started + pace.mul_f64(index as f64);
+            if let Some(rest) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(rest);
+            }
+        }
+        // The worker may still hold the last frame; flush it so the tail is
+        // included rather than lost.
+        let flushed = encoder.flush().expect("flush");
+        let last = encoder.stats().last_latency_ms;
+        for _ in 0..flushed.len() {
+            latencies.push(last as f64);
+        }
+        latencies.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        let at = |q: f64| {
+            if latencies.is_empty() {
+                return 0.0;
+            }
+            latencies[((latencies.len() - 1) as f64 * q).round() as usize]
+        };
+        let stats = encoder.stats();
+        let max = latencies.last().copied().unwrap_or(0.0);
+        (at(0.5), at(0.95), max, stats)
     }
 }

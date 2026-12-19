@@ -43,8 +43,19 @@ pub mod v4l2;
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 pub use v4l2::V4l2Camera;
 
+/// The Windows Media Foundation webcam source.
+#[cfg(windows)]
+pub mod media_foundation;
+
+#[cfg(windows)]
+pub use media_foundation::MediaFoundationCamera;
+
 /// Screen capture sources, with an FFmpeg worker for X11 and Windows.
 pub mod screen;
+
+/// The native Windows GDI screen grabber.
+#[cfg(windows)]
+mod gdi_screen;
 
 /// Wayland screen capture through the xdg-desktop-portal ScreenCast session.
 #[cfg(target_os = "linux")]
@@ -63,4 +74,4 @@ pub use frame::{MAX_VIDEO_DIMENSION, PixelFormat, VideoFrame};
 pub use pipeline::{
     EncodedUnit, EncoderStats, PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline,
 };
-pub use source::{SourceInfo, SourceKind, SyntheticSource, VideoSource};
+pub use source::{CameraSettings, SourceInfo, SourceKind, SyntheticSource, VideoSource};
