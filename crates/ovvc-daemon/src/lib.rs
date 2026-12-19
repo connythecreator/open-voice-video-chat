@@ -20,6 +20,8 @@ mod tray;
 mod tray_icons;
 mod udp_call;
 mod video;
+mod video_options;
+mod voice_input;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

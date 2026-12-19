@@ -1442,6 +1442,49 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
 }
 
 #[test]
+fn streamer_mode_hides_the_invite_address_and_code() {
+    let mut addresses = populated_state();
+    addresses.dialog = Dialog::Invite;
+    addresses.invite_code.clear();
+    addresses.streamer_mode = true;
+    let texts = parity_visible_texts(addresses);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("addresses hidden while streaming")),
+        "streamer mode should say the addresses are hidden: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("203.0.113.7")),
+        "streamer mode leaked the invite address: {texts:?}"
+    );
+
+    let mut code = populated_state();
+    code.dialog = Dialog::Invite;
+    code.invite_code = "ovvc://invite/example".to_string();
+    code.streamer_mode = true;
+    let texts = parity_visible_texts(code);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("invite code hidden while streaming")),
+        "streamer mode should hide the code: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("ovvc://invite/example")),
+        "streamer mode leaked the invite code: {texts:?}"
+    );
+
+    let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
+    assert!(
+        privacy.iter().any(|text| text.contains("streamer mode")),
+        "the privacy tab is missing the streamer toggle: {privacy:?}"
+    );
+}
+
+#[test]
 fn categories_and_kinds_render_in_the_sidebar() {
     let ctx = context();
     let mut state = with_guilds();
@@ -2607,6 +2650,26 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ),
         ("settings-voice-video", voice_settings_state()),
         (
+            "settings-privacy",
+            settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        ),
+        (
+            "settings-notifications",
+            settings_state(SettingsTab::Notifications, DetailLevel::Simple),
+        ),
+        (
+            "settings-accessibility",
+            settings_state(SettingsTab::Accessibility, DetailLevel::Simple),
+        ),
+        (
+            "settings-keybinds",
+            settings_state(SettingsTab::Keybinds, DetailLevel::Simple),
+        ),
+        (
+            "settings-advanced",
+            settings_state(SettingsTab::Advanced, DetailLevel::Simple),
+        ),
+        (
             "settings-network",
             settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
@@ -2923,6 +2986,11 @@ fn voice_grid_state(share: bool) -> AppState {
 
 fn voice_settings_state() -> AppState {
     let mut state = settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple);
+    state.capabilities = vec![
+        ovvc_ipc::CAP_VIDEO_OPTIONS.to_string(),
+        ovvc_ipc::CAP_VOICE_INPUT.to_string(),
+        ovvc_ipc::CAP_SCREEN_AUDIO.to_string(),
+    ];
     state.video_options = Some(VideoOptions::default());
     state.voice.audio = Some(VoiceAudioStats {
         backend: "null".to_string(),
@@ -3248,7 +3316,11 @@ fn the_settings_tabs_match_the_design() {
         "voice and video; every value starts as a deliberate choice or an explicit off",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "audio processing",
+        "noise gate",
+        "automatic gain",
     ] {
         assert!(
             voice_texts.iter().any(|text| text.contains(expected)),
@@ -3330,6 +3402,7 @@ fn the_settings_tabs_match_the_design() {
     let mut keybind_rows = vec![
         "keys for voice and calls; push-to-talk is fixed to F8 here",
         "push-to-talk key",
+        "push-to-mute key",
     ];
     #[cfg(feature = "unbacked-ui")]
     keybind_rows.push("configurable bindings");
@@ -3390,7 +3463,7 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             .rect()
     };
     let first = left(&two, "allow non-friend dms");
-    let last = left(&two, "blocked users");
+    let last = left(&two, "add from this commune");
     assert!(
         last.left() > first.left() + 60.0,
         "1180x760 must show two columns: first {first:?}, last {last:?}"
@@ -3408,8 +3481,8 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     );
     three.run();
     let first = left(&three, "allow non-friend dms");
-    let middle = left(&three, "friend requests");
-    let last = left(&three, "blocked users");
+    let middle = left(&three, "streamer mode");
+    let last = left(&three, "add from this commune");
     assert!(
         first.left() < middle.left() && middle.left() < last.left(),
         "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"
@@ -3420,6 +3493,29 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             "a settings row overflowed the 1920 window: {rect:?}"
         );
     }
+}
+
+/// The narrow layout puts the level rail below the list inside the scroll
+/// area. It must not be placed beside the list, where it clips off the right
+/// edge of a 760-wide window.
+#[test]
+fn the_settings_rail_stays_inside_a_760_window() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        [760.0, 480.0],
+    );
+    harness.run();
+    let rect = harness
+        .query_all_by_label("detail level (global)")
+        .next()
+        .expect("the level rail is missing")
+        .rect();
+    assert!(
+        rect.right() <= 760.0,
+        "the level rail clipped the 760 window: {rect:?}"
+    );
 }
 
 /// One datum, one home. A setting row must not be drawn on two tabs, and the
@@ -3443,6 +3539,10 @@ fn every_settings_row_has_one_home() {
         "presence visibility",
         "input device",
         "push-to-talk key",
+        "push-to-mute key",
+        "echo cancellation",
+        "priority speaker",
+        "bitrate ceiling",
     ];
     // Planned rows only exist in a design-review build.
     #[cfg(feature = "unbacked-ui")]
@@ -3463,8 +3563,10 @@ fn every_settings_row_has_one_home() {
                 "diagnostics" => tab == SettingsTab::Advanced,
                 #[cfg(feature = "unbacked-ui")]
                 "proxy" => tab == SettingsTab::Advanced,
-                "input device" => tab == SettingsTab::VoiceVideo,
-                "push-to-talk key" => tab == SettingsTab::Keybinds,
+                "input device" | "echo cancellation" | "priority speaker" | "bitrate ceiling" => {
+                    tab == SettingsTab::VoiceVideo
+                }
+                "push-to-talk key" | "push-to-mute key" => tab == SettingsTab::Keybinds,
                 "connection" => false,
                 _ => false,
             };
@@ -3798,10 +3900,6 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "experimental flags",
                 "developer mode",
                 "reset settings",
-                "input mode",
-                "input sensitivity",
-                "echo cancellation",
-                "noise suppression",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -4258,7 +4356,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let texts = visible_texts(&harness);
     // The tile grid is the single home for the participant captions; the old
     // duplicate "participants" strip is gone.
-    for expected in ["Conleth [spk] [you]", "Ada", "Grace", "[v] camera: on"] {
+    for expected in ["Conleth [you]", "Ada", "Grace", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
@@ -4279,12 +4377,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in [
-        "[sharing] Ada",
-        "Conleth [spk] [you]",
-        "Ada",
-        "[v] camera: on",
-    ] {
+    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"
@@ -5535,10 +5628,18 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "audio",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "noise gate",
+        "automatic gain",
+        "echo cancellation",
+        "push-to-mute",
+        "priority speaker",
         "microphone level",
         "camera",
         "camera device",
+        "camera resolution",
+        "camera frame rate",
         "screen share",
         "screen resolution",
         "720p",
@@ -5547,10 +5648,16 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "screen frame rate",
         "15 fps",
         "share cursor",
+        "share audio",
         "video quality",
         "sharp",
         "balanced",
         "light",
+        "encoding",
+        "hardware acceleration",
+        "bitrate ceiling",
+        "effective encoder",
+        "vp9",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
@@ -5561,7 +5668,9 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
 
 #[test]
 fn the_voice_settings_controls_emit_video_options() {
-    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    // Tall enough that every group is on-screen and clickable; the real
+    // window scrolls instead.
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 2200.0]);
     harness.run();
     harness
         .query_by_label("screen resolution: 720p")
@@ -5595,6 +5704,152 @@ fn the_voice_settings_controls_emit_video_options() {
             .screen_fps,
         10,
         "10 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera resolution: 720p")
+        .expect("the camera 720p control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    let changed = changed.expect("camera 720p must emit SetVideoOptions");
+    assert_eq!(
+        (changed.camera_width, changed.camera_height),
+        (1280, 720),
+        "camera 720p did not set 1280x720"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera frame rate: 60 fps")
+        .expect("the camera 60 fps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("camera 60 fps must emit SetVideoOptions")
+            .camera_fps,
+        60,
+        "camera 60 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("hardware acceleration")
+        .last()
+        .expect("the hardware acceleration control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        !changed
+            .expect("hardware acceleration must emit SetVideoOptions")
+            .hardware_accel,
+        "the hardware toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("share audio")
+        .last()
+        .expect("the share-audio control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        changed
+            .expect("share audio must emit SetVideoOptions")
+            .screen_audio,
+        "the share-audio toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("bitrate ceiling: 2 Mbps")
+        .expect("the 2 Mbps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("2 Mbps must emit SetVideoOptions")
+            .bitrate_kbps,
+        2000,
+        "the bitrate ceiling did not apply"
+    );
+}
+
+#[test]
+fn the_voice_input_toggles_emit_settings() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    harness.run();
+
+    for (label, check) in [
+        (
+            "push-to-mute",
+            (|settings: &ovvc_ipc::VoiceInputSettings| !settings.push_to_mute)
+                as fn(&ovvc_ipc::VoiceInputSettings) -> bool,
+        ),
+        (
+            "priority speaker",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.priority_speaker,
+        ),
+        (
+            "echo cancellation",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.echo_cancellation,
+        ),
+    ] {
+        actions.borrow_mut().clear();
+        harness
+            .query_all_by_label(label)
+            .last()
+            .unwrap_or_else(|| panic!("missing {label:?}"))
+            .click();
+        harness.run();
+        let changed = actions.borrow().iter().find_map(|action| match action {
+            Action::SetVoiceInput(settings) => Some(settings.clone()),
+            _ => None,
+        });
+        let changed = changed.unwrap_or_else(|| panic!("{label:?} did not emit SetVoiceInput"));
+        assert!(check(&changed), "{label:?} did not flip its setting");
+    }
+}
+
+#[test]
+fn the_fullscreen_share_draws_over_the_call() {
+    let mut state = voice_grid_state(true);
+    state.voice.screen_fullscreen = true;
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("waiting for the first screen frame")),
+        "the fullscreen share did not draw: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("exit fullscreen share") || text.contains("[x] exit")),
+        "the fullscreen share has no exit control: {texts:?}"
     );
 }
 

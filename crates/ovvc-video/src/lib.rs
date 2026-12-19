@@ -74,4 +74,4 @@ pub use frame::{MAX_VIDEO_DIMENSION, PixelFormat, VideoFrame};
 pub use pipeline::{
     EncodedUnit, EncoderStats, PassthroughEncoder, VideoEncoder, VideoPacket, VideoPipeline,
 };
-pub use source::{SourceInfo, SourceKind, SyntheticSource, VideoSource};
+pub use source::{CameraSettings, SourceInfo, SourceKind, SyntheticSource, VideoSource};

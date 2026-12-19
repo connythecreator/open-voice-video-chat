@@ -68,10 +68,15 @@ appends `Op::SetLowBandwidth`; the daemon-only `low-bandwidth` capability keeps
 an older daemon from ever receiving it.
 
 Custom emoji and stickers are additive event kinds (tags 46 and 47) behind the
-existing version-2 tag envelope, so `EVENT_VERSION` stays at 2. The daemon
-surface is `IPC_PROTOCOL` 11.11, which appends `Op::DeleteGuild` and
-`Op::EmojiList` behind the daemon-only `emoji` capability; no existing
-discriminant moves.
+existing version-2 tag envelope, so `EVENT_VERSION` stays at 2. The 0.5 line
+sets `IPC_PROTOCOL` to the build's `major.minor` (0.5 here, with `IPC_VERSION`
+5), appends `Op::DeleteGuild`, `Op::EmojiList`, `Op::SetOutputVolume`,
+`Op::SetUserVolume` (the volume ops behind the existing `voice-audio`
+capability), `Op::GetVoiceInput` and `Op::SetVoiceInput` (behind the new
+`voice-input` capability), `Op::GetVideoStatus` (behind the existing
+`video-options` capability) and `Op::SetPushToMuteHeld` (behind `voice-input`).
+The new `screen-audio` capability is advertised only where the monitor path
+exists. Every 11.x peer is fenced at the handshake.
 
 Hybrid event signatures did **not** move `EVENT_VERSION` or
 `SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the
@@ -89,8 +94,8 @@ PROTOCOL=/ovvc/5
 KAD_PROTOCOL=/ovvc/kad/1
 IDENTIFY_PROTOCOL=/ovvc/identify/1
 ANNOUNCE_VERSION=1
-IPC_PROTOCOL=11.11
-IPC_VERSION=38
+IPC_PROTOCOL=0.5
+IPC_VERSION=5
 CONTROL_VERSION=11
 EVENT_VERSION=2
 INVITE_VERSION=1.0.0

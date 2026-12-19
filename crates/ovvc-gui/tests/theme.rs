@@ -111,6 +111,78 @@ fn a_palette_installed_from_the_file_maps_back_to_its_preset() {
     }
 }
 
+/// Relative luminance from the WCAG 2.1 definition.
+fn luminance(color: Color32) -> f32 {
+    fn channel(value: u8) -> f32 {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.039_28 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    let (lighter, darker) = if a > b { (a, b) } else { (b, a) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+#[test]
+fn the_gui_tokens_match_the_2026_12_19_design_rules() {
+    use ovvc_gui::metrics as m;
+
+    // Body text never drops below 12px; a setting label is 14px.
+    for size in [
+        m::TYPE_MICRO,
+        m::TYPE_SMALL,
+        m::TYPE_LABEL,
+        m::TYPE_READ,
+        m::TYPE_BODY_READ,
+        m::SETTINGS_DESC,
+        m::SETTINGS_METADATA,
+        m::SETTINGS_RAIL_LABEL,
+        m::SETTINGS_KEYBOARD,
+        m::SLIDER_LABEL,
+    ] {
+        assert!(size >= 12.0, "body text is {size}px, below the 12px floor");
+    }
+    assert_eq!(m::SETTINGS_NAME, 14.0);
+    assert_eq!(m::TYPE_HEADING, 16.0);
+    assert_eq!(m::TYPE_DISPLAY, 22.0);
+    assert_eq!(m::SETTINGS_COLUMN_GAP, 24.0);
+    assert_eq!(m::SETTINGS_ROW_GAP_HALF, 8.0);
+    assert_eq!(m::SETTINGS_NAME_DESC_GAP, 8.0);
+
+    // The phosphor palette is the documented token set.
+    let p = Palette::default();
+    assert_eq!(p.bg, Color32::from_rgb(0x08, 0x0c, 0x09));
+    assert_eq!(p.panel, Color32::from_rgb(0x0c, 0x11, 0x0d));
+    assert_eq!(p.accent, Color32::from_rgb(0x5c, 0xff, 0x8a));
+    assert_eq!(p.bright, Color32::from_rgb(0xe0, 0xff, 0xe6));
+    assert_eq!(p.text, Color32::from_rgb(0xb8, 0xd4, 0xbc));
+    assert_eq!(p.muted, Color32::from_rgb(0x74, 0x8f, 0x7a));
+
+    // Descriptions are muted and pass WCAG AA on both surfaces.
+    assert!(
+        contrast(p.muted, p.bg) >= 4.5,
+        "muted on bg is {:.2}:1",
+        contrast(p.muted, p.bg)
+    );
+    assert!(
+        contrast(p.muted, p.panel) >= 4.5,
+        "muted on panel is {:.2}:1",
+        contrast(p.muted, p.panel)
+    );
+    assert!(
+        contrast(p.bright, p.bg) >= 4.5,
+        "bright on bg is {:.2}:1",
+        contrast(p.bright, p.bg)
+    );
+}
+
 #[test]
 fn a_fully_custom_palette_reports_the_default() {
     let ctx = Context::default();

@@ -377,6 +377,10 @@ fn default_device() -> String {
     "default".to_string()
 }
 
+fn default_output_volume_percent() -> u16 {
+    100
+}
+
 /// Audio engine selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -396,6 +400,13 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     pub frame_ms: u16,
     pub profile: String,
+    /// Master output volume as a percentage of unity, `0..=200`.
+    ///
+    /// This is applied on top of the playback pipeline gain to every mixed
+    /// frame in a call. `100` is unity, `0` is silent, and `200` is the
+    /// loudest the mixer allows before clipping.
+    #[serde(default = "default_output_volume_percent")]
+    pub output_volume_percent: u16,
 }
 
 impl Default for AudioConfig {
@@ -409,6 +420,7 @@ impl Default for AudioConfig {
             sample_rate: 48_000,
             frame_ms: 20,
             profile: "voice-standard".to_string(),
+            output_volume_percent: default_output_volume_percent(),
         }
     }
 }
@@ -472,6 +484,12 @@ impl AudioConfig {
         // directory, which differs when a desktop launcher starts it. A
         // pipeline must be absolute so it means the same file everywhere.
         validate_absolute("audio.pipeline", &self.pipeline)?;
+        if self.output_volume_percent > 200 {
+            return Err(ConfigError::Invalid(format!(
+                "audio.output_volume_percent: {} is above the 200% maximum",
+                self.output_volume_percent
+            )));
+        }
         Ok(())
     }
 }
@@ -484,8 +502,16 @@ pub struct VideoConfig {
     pub codecs: Vec<String>,
     pub hardware_accel: bool,
     pub screen_share_codec: String,
-    /// V4L2 camera index used for camera capture.
+    /// V4L2 or Media Foundation camera index used for camera capture.
     pub camera_index: u32,
+    /// Requested camera width in pixels; even and non-zero.
+    pub camera_width: u32,
+    /// Requested camera height in pixels; even and non-zero.
+    pub camera_height: u32,
+    /// Requested camera frame rate; 1 to 120.
+    pub camera_fps: u32,
+    /// Optional video bitrate ceiling in kbps; `0` keeps constant quality.
+    pub bitrate_kbps: u32,
     /// Screen capture output width in pixels; must be even and non-zero.
     pub screen_width: u32,
     /// Screen capture output height in pixels; must be even and non-zero.
@@ -496,6 +522,10 @@ pub struct VideoConfig {
     pub screen_cursor: bool,
     /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
     pub screen_quality: u8,
+    /// Mix the desktop monitor into the outgoing audio while screen sharing.
+    /// Only the Linux monitor path is implemented; the daemon advertises the
+    /// `screen-audio` capability where it can honour this.
+    pub screen_audio: bool,
 }
 
 impl Default for VideoConfig {
@@ -511,11 +541,16 @@ impl Default for VideoConfig {
             hardware_accel: true,
             screen_share_codec: "h264".to_string(),
             camera_index: 0,
+            camera_width: 640,
+            camera_height: 480,
+            camera_fps: 30,
+            bitrate_kbps: 0,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
             screen_cursor: true,
             screen_quality: 35,
+            screen_audio: false,
         }
     }
 }
@@ -553,17 +588,34 @@ impl VideoConfig {
                 self.screen_share_codec
             )));
         }
-        for (field, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+        for (field, value) in [
+            ("screen_width", self.screen_width),
+            ("screen_height", self.screen_height),
+            ("camera_width", self.camera_width),
+            ("camera_height", self.camera_height),
+        ] {
             if value == 0 {
                 return Err(ConfigError::Invalid(format!(
-                    "video.screen_{field}: must be non-zero"
+                    "video.{field}: must be non-zero"
                 )));
             }
             if !value.is_multiple_of(2) {
                 return Err(ConfigError::Invalid(format!(
-                    "video.screen_{field}: must be even, got {value}"
+                    "video.{field}: must be even, got {value}"
                 )));
             }
+        }
+        if self.camera_fps == 0 || self.camera_fps > 120 {
+            return Err(ConfigError::Invalid(format!(
+                "video.camera_fps: {} must be 1 to 120",
+                self.camera_fps
+            )));
+        }
+        if self.bitrate_kbps > 50_000 {
+            return Err(ConfigError::Invalid(format!(
+                "video.bitrate_kbps: {} must be at most 50000",
+                self.bitrate_kbps
+            )));
         }
         if self.screen_fps == 0 {
             return Err(ConfigError::Invalid(
@@ -1282,6 +1334,20 @@ mod tests {
             "only the opus engine is implemented"
         );
         config.audio.engine = "opus".to_string();
+    }
+
+    #[test]
+    fn output_volume_defaults_to_unity_and_caps_at_two_hundred() {
+        let mut config = Config::default();
+        assert_eq!(config.audio.output_volume_percent, 100);
+        config.audio.output_volume_percent = 200;
+        assert!(config.validate().is_ok());
+        config.audio.output_volume_percent = 201;
+        assert!(config.validate().is_err());
+
+        // A config written before this field existed loads at unity.
+        let parsed: Config = toml::from_str("[audio]\nprofile = \"voice-low\"\n").unwrap();
+        assert_eq!(parsed.audio.output_volume_percent, 100);
     }
 
     #[test]

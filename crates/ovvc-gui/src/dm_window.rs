@@ -126,7 +126,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .size(m::TYPE_MICRO)
                     .color(if state.connected { t.green } else { t.red }),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                 let peers = state.online_peers();
                 ui.label(
                     egui::RichText::new(if peers == 1 {
@@ -137,7 +137,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                 ui.label(
                     egui::RichText::new("dms")
                         .size(m::TYPE_MICRO)
@@ -149,7 +149,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if state.dm.call_channel.is_none()
                     && let Some(code) = dm_call_code(state)
                 {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                     ui.label(
                         egui::RichText::new(format!("{} {}", code.id, code.title))
                             .size(m::TYPE_MICRO)
@@ -158,7 +158,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .on_hover_text("Diagnostics has the log");
                 }
                 if let Some(conversation) = &selected {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                     ui.label(
                         egui::RichText::new(&conversation.peer.display_name)
                             .size(m::TYPE_MICRO)
@@ -372,8 +372,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new("profile")
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
+                    .size(m::TYPE_MICRO)
+                    .strong()
+                    .color(t.accent),
             );
             if let Some(conversation) = &selected {
                 crate::ui::avatar_tile(
@@ -425,7 +426,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 ui.label(
                     egui::RichText::new("accepted friends open a direct message from the rail")
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
             });
             return;
@@ -547,8 +548,9 @@ fn draw_friends_rail(
 ) {
     ui.label(
         egui::RichText::new("friends")
-            .size(m::TYPE_SMALL)
-            .color(t.muted),
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
     );
     let current = state.dm.friends_section;
     let mut chosen = current;
@@ -786,7 +788,7 @@ fn draw_friend_row(
             ui.label(
                 egui::RichText::new("blocked locally")
                     .size(m::TYPE_MICRO)
-                    .color(t.faint),
+                    .color(t.muted),
             );
             if rail_action(
                 ui,
@@ -866,8 +868,9 @@ fn draw_conversations(
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("conversations")
-            .size(m::TYPE_SMALL)
-            .color(t.muted),
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
     );
     if state.dm.conversations.is_empty() {
         ui.label(
@@ -923,8 +926,9 @@ fn draw_add_from_commune(
     ui.separator();
     ui.label(
         egui::RichText::new("add from this commune")
-            .size(m::TYPE_SMALL)
-            .color(t.muted),
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
     );
     let Some(guild_id) = state.selected_guild else {
         ui.label(
@@ -1040,7 +1044,7 @@ fn draw_dm_hits(
                 ui.label(
                     egui::RichText::new("-- searching --")
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
                 return;
             }

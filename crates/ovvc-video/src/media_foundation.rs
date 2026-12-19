@@ -36,11 +36,7 @@ use windows::core::{Interface, PWSTR};
 
 use crate::error::{Result, VideoError};
 use crate::frame::{PixelFormat, VideoFrame};
-use crate::source::{SourceInfo, SourceKind, VideoSource};
-
-const REQUESTED_WIDTH: u32 = 640;
-const REQUESTED_HEIGHT: u32 = 480;
-const REQUESTED_FPS: u32 = 30;
+use crate::source::{CameraSettings, SourceInfo, SourceKind, VideoSource};
 
 /// Media Foundation is started once per process and left running until exit.
 static MEDIA_FOUNDATION: OnceLock<std::result::Result<(), String>> = OnceLock::new();
@@ -95,13 +91,22 @@ impl MediaFoundationCamera {
     /// Media Foundation enumerates devices in, which is also the order the
     /// settings picker uses.
     pub fn open(index: usize) -> Result<Self> {
+        Self::open_with(index, CameraSettings::default())
+    }
+
+    /// Open the `index`-th camera and ask the driver for `settings`.
+    ///
+    /// Media Foundation negotiates the closest mode; the [`SourceInfo`] on the
+    /// opened source reports the actual size and rate.
+    pub fn open_with(index: usize, settings: CameraSettings) -> Result<Self> {
+        settings.validate()?;
         let (info_tx, info_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("ovvc-video-capture".to_string())
-            .spawn(move || capture_thread(index, info_tx, frame_tx, thread_stop))
+            .spawn(move || capture_thread(index, settings, info_tx, frame_tx, thread_stop))
             .map_err(|error| {
                 VideoError::Capture(format!("could not start the capture thread: {error}"))
             })?;
@@ -225,12 +230,13 @@ fn enumerate_cameras() -> Result<Vec<IMFActivate>> {
 
 fn capture_thread(
     index: usize,
+    settings: CameraSettings,
     info_tx: SyncSender<Result<SourceInfo>>,
     frames: SyncSender<Result<VideoFrame>>,
     stop: Arc<AtomicBool>,
 ) {
     let _com = ComGuard::new();
-    let (reader, format, info) = match open_reader(index) {
+    let (reader, format, info) = match open_reader(index, settings) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = info_tx.send(Err(error));
@@ -261,7 +267,10 @@ struct CaptureFormat {
     stride: i32,
 }
 
-fn open_reader(index: usize) -> Result<(IMFSourceReader, CaptureFormat, SourceInfo)> {
+fn open_reader(
+    index: usize,
+    settings: CameraSettings,
+) -> Result<(IMFSourceReader, CaptureFormat, SourceInfo)> {
     let cameras = enumerate_cameras()?;
     if cameras.is_empty() {
         return Err(VideoError::Capture(
@@ -294,12 +303,12 @@ fn open_reader(index: usize) -> Result<(IMFSourceReader, CaptureFormat, SourceIn
         MFCreateSourceReaderFromMediaSource(&source, &reader_attributes).map_err(mf_error)?
     };
 
-    let media_type = rgb32_type(true)?;
-    // Some cameras do not expose 640x480 at 30 fps; fall back to letting the
+    let media_type = rgb32_type(settings, true)?;
+    // Some cameras do not expose the requested mode; fall back to letting the
     // driver choose its native geometry, then read the actual size back.
     // SAFETY: the media type is valid for the call.
     if unsafe { reader.SetCurrentMediaType(stream_index(), None, &media_type) }.is_err() {
-        let fallback = rgb32_type(false)?;
+        let fallback = rgb32_type(settings, false)?;
         // SAFETY: the fallback media type is valid for the call.
         unsafe {
             reader
@@ -332,7 +341,7 @@ fn open_reader(index: usize) -> Result<(IMFSourceReader, CaptureFormat, SourceIn
     let (width, height) = frame_size
         .map(|size| ((size >> 32) as u32, size as u32))
         .filter(|(width, height)| *width > 0 && *height > 0)
-        .unwrap_or((REQUESTED_WIDTH, REQUESTED_HEIGHT));
+        .unwrap_or((settings.width, settings.height));
     // SAFETY: the GUID pointer is a static constant.
     let stride = unsafe {
         current_attributes
@@ -346,7 +355,7 @@ fn open_reader(index: usize) -> Result<(IMFSourceReader, CaptureFormat, SourceIn
     let (rate_num, rate_den) = frame_rate
         .map(|value| ((value >> 32) as u32, value as u32))
         .filter(|(num, den)| *num > 0 && *den > 0)
-        .unwrap_or((REQUESTED_FPS, 1));
+        .unwrap_or((settings.frame_rate, 1));
 
     let format = CaptureFormat {
         width,
@@ -364,7 +373,7 @@ fn open_reader(index: usize) -> Result<(IMFSourceReader, CaptureFormat, SourceIn
     Ok((reader, format, info))
 }
 
-fn rgb32_type(constrained: bool) -> Result<IMFMediaType> {
+fn rgb32_type(settings: CameraSettings, constrained: bool) -> Result<IMFMediaType> {
     // SAFETY: media type construction uses static GUIDs and a valid object.
     unsafe {
         let media_type = MFCreateMediaType().map_err(mf_error)?;
@@ -379,11 +388,14 @@ fn rgb32_type(constrained: bool) -> Result<IMFMediaType> {
             attributes
                 .SetUINT64(
                     &MF_MT_FRAME_SIZE,
-                    (u64::from(REQUESTED_WIDTH) << 32) | u64::from(REQUESTED_HEIGHT),
+                    (u64::from(settings.width) << 32) | u64::from(settings.height),
                 )
                 .map_err(mf_error)?;
             attributes
-                .SetUINT64(&MF_MT_FRAME_RATE, (u64::from(REQUESTED_FPS) << 32) | 1)
+                .SetUINT64(
+                    &MF_MT_FRAME_RATE,
+                    (u64::from(settings.frame_rate) << 32) | 1,
+                )
                 .map_err(mf_error)?;
         }
         Ok(media_type)

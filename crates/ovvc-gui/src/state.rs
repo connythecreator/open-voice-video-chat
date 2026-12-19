@@ -75,6 +75,8 @@ fn context_for_tag(tag: &RequestTag) -> Option<&'static str> {
         | RequestTag::DmVoiceState { .. } => Some("dm call"),
         RequestTag::AudioDevices => Some("audio devices"),
         RequestTag::VideoOptions => Some("video"),
+        RequestTag::VideoStatus => Some("video"),
+        RequestTag::VoiceInput => Some("voice input"),
         _ => None,
     }
 }
@@ -286,6 +288,10 @@ pub enum RequestTag {
     AudioDevices,
     /// The camera and screen capture tuning.
     VideoOptions,
+    /// What a running capture actually opened.
+    VideoStatus,
+    /// The local voice-input mode, sensitivity and processing toggles.
+    VoiceInput,
     /// Leave a commune's roster.
     LeaveGuild {
         guild_id: GuildId,
@@ -481,6 +487,15 @@ pub enum Action {
     /// Set push-to-talk, whether or not this window is in a call. The
     /// application owns the write and publishes it when there is a call.
     SetPushToTalk(bool),
+    /// Set the master output volume for the local call, `0..=200` percent.
+    SetOutputVolume(u16),
+    /// Set one member's playback volume for the local call, `0..=200` percent.
+    SetUserVolume {
+        author: AuthorId,
+        volume_percent: u16,
+    },
+    /// Start or stop the microphone loopback test in the local call.
+    SetMicTest(bool),
     /// Publish the local member's three call flags. When this window is not in
     /// that call, the flags are only remembered for the next join.
     SetVoiceState {
@@ -508,6 +523,8 @@ pub enum Action {
     },
     /// Change camera/screen capture tuning.
     SetVideoOptions(VideoOptions),
+    /// Replace the local voice-input mode, sensitivity and processing.
+    SetVoiceInput(ovvc_ipc::VoiceInputSettings),
     /// Replace the daemon's local social settings.
     SetSocialSettings(SocialSettings),
     /// Ask for the current social settings and relationship list again.
@@ -658,6 +675,7 @@ pub enum Action {
     CancelSetup,
     /// Change the global detail level and persist it for both frontends.
     SetDetailLevel(DetailLevel),
+    SetStreamerMode(bool),
     SetReducedMotion(bool),
     SetMotionLevel(ovvc_frontend::MotionLevel),
     SetTextScale(ovvc_frontend::TextScale),
@@ -1183,7 +1201,7 @@ impl VideoPreview {
 /// The daemon owns the call. This only mirrors what the control snapshot and
 /// the `Voice`/`VoiceAudio` events last reported, so a stale window can always
 /// be corrected by the next event.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VoiceUi {
     /// The guild and channel of the call the local member joined, if any.
     pub guild: Option<GuildId>,
@@ -1204,9 +1222,47 @@ pub struct VoiceUi {
     pub muted: bool,
     pub deafened: bool,
     pub push_to_talk: bool,
+    /// The master output volume sent to the daemon, `0..=200` percent.
+    pub output_volume_percent: u16,
+    /// The local voice-input mode, sensitivity and capture processing, as the
+    /// daemon stores them. A join reads this before it opens the microphone.
+    pub input: ovvc_ipc::VoiceInputSettings,
+    /// A voice-input read is outstanding, or the daemon has not answered yet.
+    pub input_stale: bool,
+    /// Per-author playback volume for the current call, `0..=200` percent.
+    /// A missing author plays at 100. It is sent to the daemon and applied to
+    /// that member's frames in the mix.
+    pub user_volumes: HashMap<AuthorId, u16>,
+    /// The microphone loopback test is running in the current call.
+    pub mic_test: bool,
     /// The design-review source picker is open. Gated behind `unbacked-ui` in
     /// the UI because the daemon cannot enumerate displays or windows.
     pub source_picker_open: bool,
+    /// The shared screen is shown over the whole window.
+    pub screen_fullscreen: bool,
+}
+
+impl Default for VoiceUi {
+    fn default() -> Self {
+        Self {
+            guild: None,
+            channel: None,
+            snapshots: HashMap::new(),
+            audio: None,
+            videos: HashMap::new(),
+            error: None,
+            muted: false,
+            deafened: false,
+            push_to_talk: false,
+            output_volume_percent: 100,
+            input: ovvc_ipc::VoiceInputSettings::default(),
+            input_stale: true,
+            user_volumes: HashMap::new(),
+            mic_test: false,
+            source_picker_open: false,
+            screen_fullscreen: false,
+        }
+    }
 }
 
 impl VoiceUi {
@@ -1222,7 +1278,9 @@ impl VoiceUi {
         self.audio = None;
         self.videos.clear();
         self.error = None;
+        self.mic_test = false;
         self.source_picker_open = false;
+        self.screen_fullscreen = false;
     }
 
     /// Forget the local call and every cached snapshot, for a guild switch.
@@ -2396,6 +2454,11 @@ pub struct AppState {
     /// A video-options write was refused, so the next frame re-reads the
     /// daemon's values instead of keeping the optimistic copy.
     pub video_options_stale: bool,
+    /// What a running capture actually opened, from `Op::GetVideoStatus`.
+    pub video_status: Option<ovvc_ipc::VideoStatus>,
+    /// A status read is outstanding, or the capture changed and it must be
+    /// read again.
+    pub video_status_stale: bool,
     /// The capture and playback devices currently selected. Empty until the
     /// daemon answers, and the UI treats an empty name as `default`.
     pub capture_device: String,
@@ -2452,6 +2515,9 @@ pub struct AppState {
     pub notice: Option<String>,
 
     pub show_members: bool,
+    /// Hide personal detail while the window is being shared: invite
+    /// addresses, invite codes and the local author id.
+    pub streamer_mode: bool,
     /// Stop the loader and remove non-essential transitions. Loaded from
     /// `reduced-motion` or `OVVC_REDUCED_MOTION`; the Preferences row changes it.
     pub reduced_motion: bool,
@@ -2597,6 +2663,7 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             show_members: true,
+            streamer_mode: false,
             reduced_motion: false,
             motion_level: ovvc_frontend::MotionLevel::default(),
             text_scale: ovvc_frontend::TextScale::default(),
@@ -3965,6 +4032,17 @@ impl AppState {
             (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
                 self.video_options = Some(options);
                 self.video_options_stale = false;
+            }
+            (RequestTag::VideoStatus, Reply::VideoStatus(status)) => {
+                self.video_status = status;
+                self.video_status_stale = false;
+            }
+            (RequestTag::VoiceInput, Reply::VoiceInput(settings)) => {
+                // The roster's older two-state flag follows the stored mode, so
+                // a restart in push-to-talk still marks the member as PTT.
+                self.voice.push_to_talk = settings.mode == ovvc_ipc::VoiceInputMode::PushToTalk;
+                self.voice.input = settings;
+                self.voice.input_stale = false;
             }
             (RequestTag::LeaveGuild { guild_id }, Reply::Unit) => {
                 self.finish_leave(guild_id);
@@ -8063,6 +8141,29 @@ mod tests {
         assert_eq!(state.dm.loaded_channel, Some(dm_channel));
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].body, "commune");
+    }
+
+    #[test]
+    fn a_voice_input_reply_tracks_the_roster_ptt_flag() {
+        let mut state = AppState::new();
+        state.apply_reply(
+            RequestTag::VoiceInput,
+            Ok(Reply::VoiceInput(ovvc_ipc::VoiceInputSettings {
+                mode: ovvc_ipc::VoiceInputMode::PushToTalk,
+                ..ovvc_ipc::VoiceInputSettings::default()
+            })),
+        );
+        assert!(state.voice.push_to_talk);
+        assert!(!state.voice.input_stale);
+
+        state.apply_reply(
+            RequestTag::VoiceInput,
+            Ok(Reply::VoiceInput(ovvc_ipc::VoiceInputSettings {
+                mode: ovvc_ipc::VoiceInputMode::VoiceActivity,
+                ..ovvc_ipc::VoiceInputSettings::default()
+            })),
+        );
+        assert!(!state.voice.push_to_talk);
     }
 
     #[test]
