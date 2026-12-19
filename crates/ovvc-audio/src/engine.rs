@@ -706,13 +706,15 @@ impl AudioEngine {
 
     /// Read one capture frame and turn it into an encoded packet.
     ///
-    /// Returns `None` when the source has no more frames, when muted, or when
-    /// the input gate is closed: push-to-talk without a held key or
-    /// voice-activity while the detector is silent. The frame is read even when
-    /// it will not be sent, so a live capture ring cannot accumulate audio
-    /// that would be handed to the encoder after unmuting. The capture
-    /// pipeline's `Gain` node is applied before encoding, and the timestamp
-    /// advances by one frame only when a packet is actually sent.
+    /// Returns `None` when the source has no more frames, when the microphone
+    /// is muted and no desktop audio is attached, or when the input gate is
+    /// closed: push-to-talk without a held key or voice-activity while the
+    /// detector is silent. Desktop audio from a screen share bypasses the
+    /// microphone gate. The frame is read even when it will not be sent, so a
+    /// live capture ring cannot accumulate audio that would be handed to the
+    /// encoder after unmuting. The capture pipeline's `Gain` node is applied
+    /// before encoding, and the timestamp advances by one frame only when a
+    /// packet is actually sent.
     pub fn pump_capture(&mut self) -> Result<Option<MediaPacket>> {
         let Some(mut frame) = self.backend.read_capture()? else {
             return Ok(None);
