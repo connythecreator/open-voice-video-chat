@@ -422,7 +422,10 @@ impl AudioEngine {
     /// audio either.
     pub fn set_muted(&mut self, muted: bool) -> Result<()> {
         if self.muted != muted {
-            self.backend.set_capture_active(!muted)?;
+            // A muted microphone still needs the capture device while desktop
+            // audio is attached, because the monitor is read on the same tick.
+            self.backend
+                .set_capture_active(!muted || self.screen_audio.is_some())?;
             self.muted = muted;
             if muted {
                 // Muted frames are read and discarded before the detector, so
@@ -560,8 +563,16 @@ impl AudioEngine {
             if self.screen_audio.is_none() {
                 self.screen_audio = Some(crate::screen_audio::ScreenAudio::open()?);
             }
+            // While muted the device was paused; resume it for the monitor.
+            if self.muted {
+                self.backend.set_capture_active(true)?;
+            }
         } else {
             self.screen_audio = None;
+            // Disabling the share while muted returns to a paused device.
+            if self.muted {
+                self.backend.set_capture_active(false)?;
+            }
         }
         Ok(())
     }
