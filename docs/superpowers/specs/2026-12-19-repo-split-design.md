@@ -299,9 +299,9 @@ the same ed25519 key.
 
 ```
 ovvc-server serve --config <path>
-ovvc-server guild create --bundle <dir>
+ovvc-server guild create --bundle <dir> --expect-head <event-id>
 ovvc-server guild list
-ovvc-server guild import --guild <id> --bundle <dir> [--from <multiaddr>]
+ovvc-server guild import --guild <id> --bundle <dir> --expect-head <event-id> [--from <multiaddr>]
 ovvc-server identity show
 ```
 
@@ -315,6 +315,12 @@ server's own author id appears in `Storage::list_members`, verifies that
 not name the server is refused, with the server's author id in the message so
 the owner can add it. A bundle without the roster marker is refused with the
 owner command to run first.
+
+`--expect-head` is required on both import commands. The founder-signed head
+proves the bundle is internally complete, but a fresh data directory has no
+recorded head, so it cannot tell an old but validly signed bundle from the
+current one. The operator takes the head from the owner or another member out
+of band, and an import whose signed head differs is refused.
 
 The server never calls `adopt_roster`. Only the founder may sign the marker,
 and the server is not the founder. The owner runs `ovvc guild adopt-roster
