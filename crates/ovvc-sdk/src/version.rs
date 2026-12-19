@@ -13,13 +13,12 @@ use crate::error::{Error, Result};
 pub const SDK_VERSION: &str = "0.5.0-alpha.1";
 
 /// The lowest wire major this build speaks.
-pub const MIN_IPC_MAJOR: u32 = 11;
+pub const MIN_IPC_MAJOR: u32 = 0;
 
 /// Every wire major this build accepts.
 ///
-/// Only one entry today. A second entry is how the SDK keeps working against
-/// the previous daemon major during a migration window.
-pub const SUPPORTED_IPC_MAJORS: &[u32] = &[11];
+/// The 0.5 line is major 0; every 11.x daemon is fenced at the handshake.
+pub const SUPPORTED_IPC_MAJORS: &[u32] = &[0];
 
 /// The oldest daemon version this SDK documents support for.
 ///
@@ -132,13 +131,12 @@ impl Capabilities {
         set(Self::GUILDS, true);
         set(Self::MEMBERS, true);
         set(Self::HISTORY_BACK, true);
-        // Forward pages and the resync signal: both arrived in the 11.x line.
-        // The per-channel and guild-wide forward ops shipped together in 11.3.
+        // Forward pages and the resync signal are part of the 0.5 baseline.
         set(
             Self::HISTORY_FORWARD,
             has(ovvc_ipc::CAP_EVENTS_AFTER) && has(ovvc_ipc::CAP_CHANNEL_EVENTS_AFTER),
         );
-        set(Self::STREAM, (major, minor) >= (11, 1));
+        set(Self::STREAM, (major, minor) >= (0, 5));
         set(Self::BLOBS, has(ovvc_ipc::CAP_ATTACHMENTS));
         set(Self::CONTROL, has(ovvc_ipc::CAP_CONTROL));
         set(
@@ -151,8 +149,8 @@ impl Capabilities {
         set(Self::AUDIO_DEVICES, has(ovvc_ipc::CAP_AUDIO_DEVICES));
         set(Self::NOTIFICATIONS, has(ovvc_ipc::CAP_NOTIFICATIONS));
         // Search has no capability name in the closed registry; it is part of
-        // the major-11 surface.
-        set(Self::SEARCH, major >= 11);
+        // the 0.5 baseline surface.
+        set(Self::SEARCH, true);
         set(
             Self::DM,
             has(ovvc_ipc::CAP_DM) && has(ovvc_ipc::CAP_DM_CALL),
@@ -259,7 +257,7 @@ mod tests {
             "presence".to_string(),
             "attachments".to_string(),
         ];
-        let capabilities = Capabilities::derive(&names, None, "11.1");
+        let capabilities = Capabilities::derive(&names, None, "0.5");
         assert!(capabilities.contains(Capabilities::ATTACH));
         assert!(capabilities.contains(Capabilities::HISTORY_BACK));
         assert!(capabilities.contains(Capabilities::STREAM));
@@ -282,14 +280,14 @@ mod tests {
             "read-cursor".to_string(),
             "permissions".to_string(),
         ];
-        let capabilities = Capabilities::derive(&names, None, "11.3");
+        let capabilities = Capabilities::derive(&names, None, "0.5");
         assert!(capabilities.contains(Capabilities::HISTORY_FORWARD));
         assert!(capabilities.contains(Capabilities::READ_CURSOR));
         assert!(capabilities.contains(Capabilities::PERMISSIONS));
         assert!(capabilities.contains(Capabilities::STREAM));
 
         // One of the two forward names is not enough to promise the pair.
-        let only_guild = Capabilities::derive(&["events-after".to_string()], None, "11.2");
+        let only_guild = Capabilities::derive(&["events-after".to_string()], None, "0.5");
         assert!(!only_guild.contains(Capabilities::HISTORY_FORWARD));
     }
 }
