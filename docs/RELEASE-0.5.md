@@ -38,8 +38,13 @@ are still unproven.
 - [ ] Create and join a commune; text, edit, delete, reactions, replies,
       mentions and search.
 - [ ] Friends and DM rail: requests, accept/decline, block, presence, notes.
-- [ ] Voice join/leave, mute/deafen, push-to-talk, per-user volume.
-- [ ] Camera on/off, screen share start/stop, streamer mode if shipped.
+- [ ] Voice join/leave, mute/deafen, input mode (open, PTT, voice activity),
+      input sensitivity, noise gate, automatic gain, echo cancellation, mic
+      test, push-to-talk, push-to-mute, priority speaker, output and per-user
+      volume.
+- [ ] Camera on/off at 480p/720p/1080p and 15/30/60 fps, screen share
+      start/stop with system audio and fullscreen, hardware encoder selection
+      and fallback, bitrate ceiling, streamer mode.
 - [ ] Settings and network: transport choices persist, NAT state is shown, and
       a reconnect is never silent.
 - [ ] CLI and TUI attach to the same daemon; `doctor` probes the endpoint.

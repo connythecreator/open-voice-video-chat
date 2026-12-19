@@ -241,6 +241,100 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     draw_central(ui, state, actions, &t);
     let ctx = ui.ctx().clone();
     draw_dialogs(&ctx, state, actions, &t);
+    draw_share_fullscreen(&ctx, state, actions, &t);
+}
+
+/// Show the local or first shared screen over the whole window.
+///
+/// This is an in-window surface rather than a second viewport: it keeps the
+/// call's audio and controls in the same context, and Escape returns to the
+/// call. It draws last so no panel paints over it.
+fn draw_share_fullscreen(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    _actions: &mut [Action],
+    t: &theme::Palette,
+) {
+    if !state.voice.screen_fullscreen {
+        return;
+    }
+    let author = state
+        .identity
+        .filter(|author| state.voice.local_state(*author).screen_share)
+        .or_else(|| {
+            let channel = state.voice.channel?;
+            let snapshot = state.voice.snapshots.get(&channel)?;
+            snapshot
+                .members
+                .iter()
+                .find(|member| member.state.screen_share)
+                .map(|member| member.author)
+        });
+    let Some(author) = author else {
+        // The share ended while the viewer was open.
+        state.voice.screen_fullscreen = false;
+        return;
+    };
+
+    let mut exit = false;
+    egui::Area::new(egui::Id::unique("share-fullscreen"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.set_min_size(screen.size());
+            ui.painter()
+                .rect_filled(screen, egui::CornerRadius::ZERO, t.bg);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(screen.shrink(10.0))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("screen share")
+                                .size(m::TYPE_HEADING)
+                                .strong()
+                                .color(t.bright),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if option_button(ui, "[x] exit", "exit fullscreen share", false, t)
+                                .clicked()
+                            {
+                                exit = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if let Some(texture) =
+                        preview_texture(ui, state, author, ovvc_ipc::VideoSourceKind::Screen)
+                    {
+                        let [width, height] = texture.resolution();
+                        let aspect = width as f32 / height.max(1) as f32;
+                        let size = fit_within_size(ui.available_size(), aspect);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter().image(
+                            texture.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("waiting for the first screen frame")
+                                    .size(m::TYPE_BODY_READ)
+                                    .color(t.muted),
+                            );
+                        });
+                    }
+                },
+            );
+        });
+
+    if exit || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.voice.screen_fullscreen = false;
+    }
 }
 
 /// Drop any overlay dialog before a full-page view draws. The overlay is not
@@ -283,7 +377,16 @@ fn draw_top_bar(
                         .strong()
                         .color(t.accent),
                 );
-                ui.label(RichText::new("//").size(m::TYPE_SMALL).color(t.faint));
+                ui.label(RichText::new("//").size(m::TYPE_SMALL).color(t.muted));
+                if state.streamer_mode {
+                    ui.label(
+                        RichText::new("[streamer]")
+                            .size(m::TYPE_SMALL)
+                            .strong()
+                            .color(t.yellow),
+                    )
+                    .on_hover_text("streamer mode hides invite addresses, codes and your id");
+                }
                 ui.add_space(6.0);
 
                 // `[members]` and `[config]` have moved into the member rail:
@@ -531,7 +634,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
                     ui.label(
                         RichText::new("commune:-")
                             .size(m::TYPE_SMALL)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                 }
                 separator(ui, t);
@@ -545,7 +648,7 @@ fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
                     ui.label(
                         RichText::new("channel:-")
                             .size(m::TYPE_SMALL)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -678,7 +781,7 @@ fn draw_channel_sidebar(
                         ui.label(
                             RichText::new("-- no channels --")
                                 .size(m::TYPE_LABEL)
-                                .color(t.faint),
+                                .color(t.muted),
                         );
                     }
                     // A thread is reached through its parent message or the
@@ -718,7 +821,7 @@ fn draw_channel_sidebar(
                             ui.label(
                                 RichText::new("-- empty --")
                                     .size(m::TYPE_SMALL)
-                                    .color(t.faint),
+                                    .color(t.muted),
                             );
                         }
                     }
@@ -959,7 +1062,7 @@ fn draw_member_panel(
                 ui.label(
                     RichText::new(format!("m\n{}", state.members.len()))
                         .size(m::TYPE_MICRO)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
                 return;
             }
@@ -1000,7 +1103,7 @@ fn draw_member_panel(
                         ui.label(
                             RichText::new("-- no members --")
                                 .size(m::TYPE_SMALL)
-                                .color(t.faint),
+                                .color(t.muted),
                         );
                     }
                     let members = state.members.clone();
@@ -1067,6 +1170,69 @@ fn draw_member_panel(
                             actions.push(Action::OpenProfile {
                                 guild_id,
                                 author: member.author,
+                            });
+                        }
+                        // While this member is in the local call, a right-click
+                        // sets only their playback volume in the mix.
+                        let in_call = state
+                            .voice
+                            .channel
+                            .and_then(|channel| state.voice.snapshots.get(&channel))
+                            .map(|snapshot| {
+                                snapshot
+                                    .members
+                                    .iter()
+                                    .any(|peer| peer.author == member.author)
+                            })
+                            .unwrap_or(false);
+                        if in_call && !state.is_self(member.author) {
+                            response.context_menu(|ui| {
+                                let current =
+                                    *state.voice.user_volumes.get(&member.author).unwrap_or(&100);
+                                ui.label(
+                                    RichText::new(format!("{} volume", member.display_name))
+                                        .size(m::TYPE_SMALL)
+                                        .color(t.muted),
+                                );
+                                ui.horizontal(|ui| {
+                                    if option_button(
+                                        ui,
+                                        "[ - ]",
+                                        "decrease this member's volume",
+                                        false,
+                                        t,
+                                    )
+                                    .clicked()
+                                        && current > 0
+                                    {
+                                        actions.push(Action::SetUserVolume {
+                                            author: member.author,
+                                            volume_percent: current.saturating_sub(10),
+                                        });
+                                        ui.close();
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{current}%"))
+                                            .size(m::TYPE_SMALL)
+                                            .color(t.text),
+                                    );
+                                    if option_button(
+                                        ui,
+                                        "[ + ]",
+                                        "increase this member's volume",
+                                        false,
+                                        t,
+                                    )
+                                    .clicked()
+                                        && current < 200
+                                    {
+                                        actions.push(Action::SetUserVolume {
+                                            author: member.author,
+                                            volume_percent: (current + 10).min(200),
+                                        });
+                                        ui.close();
+                                    }
+                                });
                             });
                         }
                     }
@@ -1220,8 +1386,9 @@ fn section_header(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(
             RichText::new(title.to_lowercase())
-                .size(m::TYPE_SMALL)
-                .color(t.muted),
+                .size(m::TYPE_MICRO)
+                .strong()
+                .color(t.accent),
         );
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1311,7 +1478,7 @@ fn draw_central(
                         ui.label(
                             RichText::new("change the find text, or clear it to read the channel")
                                 .size(t.small)
-                                .color(t.faint),
+                                .color(t.muted),
                         );
                     });
                 }
@@ -1373,7 +1540,7 @@ fn draw_central(
                                     "there is more history here than this account can see",
                                 )
                                 .size(t.small)
-                                .color(t.faint),
+                                .color(t.muted),
                             );
                         });
                     }
@@ -1382,7 +1549,7 @@ fn draw_central(
                             ui.label(
                                 RichText::new("-- older history is not visible to this account --")
                                     .size(t.small)
-                                    .color(t.faint),
+                                    .color(t.muted),
                             );
                         });
                     }
@@ -1397,7 +1564,7 @@ fn draw_central(
                             ui.label(
                                 RichText::new("say something to start the channel")
                                     .size(t.small)
-                                    .color(t.faint),
+                                    .color(t.muted),
                             );
                         });
                     }
@@ -1494,7 +1661,7 @@ fn draw_channel_denied(
         ui.label(
             RichText::new("this channel is not visible to this account")
                 .size(t.small)
-                .color(t.faint),
+                .color(t.muted),
         );
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(refusal).size(t.small).color(t.muted)).wrap());
@@ -1502,7 +1669,7 @@ fn draw_channel_denied(
         ui.label(
             RichText::new("ask a role holder for view channel in this channel")
                 .size(t.small)
-                .color(t.faint),
+                .color(t.muted),
         );
         ui.add_space(8.0);
         if icon_text_button(ui, "r", "retry", "Reload this channel", t).clicked() {
@@ -1569,7 +1736,7 @@ fn onboarding(
         ui.label(
             RichText::new("a terminal for peers")
                 .size(m::TYPE_LABEL)
-                .color(t.faint),
+                .color(t.muted),
         );
         ui.add_space(16.0);
         if !state.connected {
@@ -1746,13 +1913,13 @@ fn draw_voice_panel(
                 "not in this call; the flags above are remembered and published when you join",
             )
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
         );
     } else if push_to_talk {
         ui.label(
             RichText::new("push-to-talk is on: hold F8 to transmit")
                 .size(m::TYPE_MICRO)
-                .color(t.faint),
+                .color(t.muted),
         );
     }
 
@@ -2103,10 +2270,26 @@ pub(crate) fn draw_call_stage(
         if state.identity == Some(member.author) {
             caption.push_str(" [you]");
         }
+        // The speaking indicator is a vertical spectrum rising from the base of
+        // the tile; the caption sits at the top so the bars have the base clear.
+        if member.state.speaking {
+            let time = ui.input(|input| input.time);
+            let energy = if state.identity == Some(member.author) {
+                state
+                    .voice
+                    .audio
+                    .as_ref()
+                    .map(|audio| (audio.rms / 4000.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.5)
+            } else {
+                0.5
+            };
+            draw_speaking_spectrum(&painter, rect, energy, time, t);
+        }
         let caption = elide(&caption, (((tile_w - 12.0) / 7.0) as usize).max(8));
         painter.text(
-            rect.left_bottom() + egui::vec2(6.0, -5.0),
-            Align2::LEFT_BOTTOM,
+            rect.left_top() + egui::vec2(6.0, 5.0),
+            Align2::LEFT_TOP,
             &caption,
             FontId::monospace(m::TYPE_SMALL),
             if member.state.speaking {
@@ -2122,6 +2305,47 @@ pub(crate) fn draw_call_stage(
         );
         let label = caption.clone();
         response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, false, &label));
+    }
+}
+
+/// Draw the speaking indicator: a vertical spectrum of bars rising from the
+/// base of a participant tile.
+///
+/// `energy` is the call's current level in `0.0..=1.0`; it scales the bars so a
+/// louder speaker reads taller. A slow ripple and an envelope give the row the
+/// shape of an FFT rather than a flat meter. The bars are clipped to the tile,
+/// so they never spill over the caption or the neighbouring tile.
+fn draw_speaking_spectrum(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    energy: f32,
+    time: f64,
+    t: &theme::Palette,
+) {
+    const BARS: usize = 26;
+    const GAP: f32 = 3.0;
+    const INSET: f32 = 8.0;
+
+    let span = (rect.width() - INSET * 2.0).max(0.0);
+    let bar_w = ((span - GAP * (BARS as f32 - 1.0)) / BARS as f32).max(1.0);
+    let base = rect.bottom() - 2.0;
+    let max_h = (rect.height() * 0.46).max(8.0);
+    let level = energy.clamp(0.0, 1.0);
+    // Even a quiet speaker keeps a visible baseline so the card reads as
+    // "this person is talking", not as a dead meter.
+    let gain = 0.40 + 0.60 * level;
+    let clipped = painter.with_clip_rect(rect.shrink(1.0));
+    for index in 0..BARS {
+        let x = rect.left() + INSET + index as f32 * (bar_w + GAP);
+        let u = index as f32 / (BARS - 1) as f32;
+        // A soft peak left of centre, falling toward the edges.
+        let envelope = 0.30 + 0.70 * (1.0 - ((u - 0.32).abs() * 1.7)).clamp(0.0, 1.0);
+        let phase = time as f32 * 6.0 + index as f32 * 0.9;
+        let ripple = (0.30 + 0.45 * phase.sin().abs() + 0.25 * (phase * 1.7).sin().abs()).min(1.0);
+        let height = (max_h * gain * envelope * ripple).max(2.0);
+        let bar =
+            egui::Rect::from_min_max(egui::pos2(x, base - height), egui::pos2(x + bar_w, base));
+        clipped.rect_filled(bar, egui::CornerRadius::ZERO, t.green);
     }
 }
 
@@ -2158,9 +2382,6 @@ pub(crate) fn audio_status(audio: &VoiceAudioStats) -> (String, bool) {
 
 fn voice_markers(state: VoiceMemberState) -> String {
     let mut markers = String::new();
-    if state.speaking {
-        markers.push_str("[spk]");
-    }
     if state.muted {
         push_voice_marker(&mut markers, "[mute]");
     }
@@ -2473,7 +2694,7 @@ pub(crate) fn message_row(
                             )
                             .on_hover_text(format!("identity {}", message.author));
                             if message.edited {
-                                ui.label(RichText::new("[edited]").size(t.small).color(t.faint));
+                                ui.label(RichText::new("[edited]").size(t.small).color(t.muted));
                             }
                             if mentions_me {
                                 ui.label(RichText::new("[mention]").size(t.small).color(t.yellow));
@@ -2506,7 +2727,7 @@ pub(crate) fn message_row(
                                 RichText::new("[message deleted]")
                                     .size(t.body)
                                     .italics()
-                                    .color(t.faint),
+                                    .color(t.muted),
                             );
                         } else {
                             render_body(ui, &message.body, t);
@@ -3534,7 +3755,7 @@ fn draw_dialogs(
                     ui.label(
                         RichText::new(format!("identity {}", channel.id))
                             .size(m::TYPE_MICRO)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                     ui.separator();
                     ui.label(RichText::new("name").size(m::TYPE_LABEL).color(t.muted));
@@ -3613,7 +3834,7 @@ fn draw_dialogs(
                             "your friend's commune must be online while you join. after that, this machine remembers the commune and brings it back online next launch.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                 }
                 Dialog::Invite => {
@@ -3655,12 +3876,20 @@ fn draw_dialogs(
                             );
                         }
                         if !addresses.is_empty() {
-                            for address in &addresses {
+                            if state.streamer_mode {
                                 ui.label(
-                                    RichText::new(format!("  {address}"))
+                                    RichText::new("[ addresses hidden while streaming ]")
                                         .size(m::TYPE_MICRO)
-                                        .color(t.muted),
+                                        .color(t.yellow),
                                 );
+                            } else {
+                                for address in &addresses {
+                                    ui.label(
+                                        RichText::new(format!("  {address}"))
+                                            .size(m::TYPE_MICRO)
+                                            .color(t.muted),
+                                    );
+                                }
                             }
                         }
                         ui.add_space(4.0);
@@ -3683,7 +3912,18 @@ fn draw_dialogs(
                                 "same network: a local address is enough. different networks: forward the listen port on the router and set the public invite address in settings > network.",
                             )
                             .size(m::TYPE_SMALL)
-                            .color(t.faint),
+                            .color(t.muted),
+                        );
+                    } else if state.streamer_mode {
+                        ui.label(
+                            RichText::new("[ invite code hidden while streaming ]")
+                                .size(m::TYPE_SMALL)
+                                .color(t.yellow),
+                        );
+                        ui.label(
+                            RichText::new("turn streamer mode off in settings > privacy to copy it")
+                                .size(m::TYPE_MICRO)
+                                .color(t.muted),
                         );
                     } else {
                         let response = ui.add(
@@ -3711,7 +3951,7 @@ fn draw_dialogs(
                                 "the commune must stay online while your friend joins. the code is a bearer code: anyone holding it can join.",
                             )
                             .size(m::TYPE_SMALL)
-                            .color(t.faint),
+                            .color(t.muted),
                         );
                     }
                     ui.add_space(4.0);
@@ -3911,7 +4151,7 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
             egui::Label::new(
                 RichText::new(format!("expected cause: {}", code.class.expected_cause()))
                     .size(m::TYPE_MICRO)
-                    .color(t.faint),
+                    .color(t.muted),
             )
             .wrap(),
         );
@@ -4010,6 +4250,9 @@ fn update_video_options(
     let mut options = state.video_options.clone().unwrap_or_default();
     update(&mut options);
     state.video_options = Some(options.clone());
+    // A changed mode or encoder restarts the capture, so the effective
+    // encoder row must be read again.
+    state.video_status_stale = true;
     actions.push(Action::SetVideoOptions(options));
 }
 
@@ -4037,9 +4280,9 @@ fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &th
         );
     }
     ui.label(
-        RichText::new(format!("{:.0}%", level * 100.0))
+        RichText::new(format!("{:.0}% · input meter", level * 100.0))
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
 }
 
@@ -4175,7 +4418,7 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     ui.label(
         RichText::new("applied live and remembered for the next launch")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
 }
 
@@ -4194,7 +4437,7 @@ fn profile_panel(
         ui.label(
             RichText::new("no profile selected")
                 .size(m::TYPE_LABEL)
-                .color(t.faint),
+                .color(t.muted),
         );
         return;
     };
@@ -4223,9 +4466,13 @@ fn profile_panel(
             .color(name_tint),
         );
         ui.label(
-            RichText::new(format!("id {}", short_id(&author.to_string())))
-                .size(m::TYPE_MICRO)
-                .color(t.faint),
+            RichText::new(if state.streamer_mode {
+                "id hidden while streaming".to_string()
+            } else {
+                format!("id {}", short_id(&author.to_string()))
+            })
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
         );
     });
 
@@ -4258,7 +4505,7 @@ fn profile_panel(
                 ui.label(
                     RichText::new("-- none beyond @everyone --")
                         .size(m::SETTINGS_RAIL_LABEL)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
             }
             for (role, manageable) in &revocable {
@@ -4342,7 +4589,7 @@ fn profile_panel(
                 ui.label(
                     RichText::new("last activity never")
                         .size(m::TYPE_MICRO)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
             }
         });
@@ -4350,7 +4597,7 @@ fn profile_panel(
             ui.label(
                 RichText::new("this profile has never been published")
                     .size(m::TYPE_MICRO)
-                    .color(t.faint),
+                    .color(t.muted),
             );
         }
     } else if state.profile_loading || state.profile_stale {
@@ -4405,7 +4652,7 @@ fn profile_panel(
                 state.profile_about.len()
             ))
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -4445,7 +4692,7 @@ fn profile_panel(
             ui.label(
                 RichText::new("(no about)")
                     .size(m::TYPE_LABEL)
-                    .color(t.faint),
+                    .color(t.muted),
             );
         } else {
             ui.add(
@@ -4460,7 +4707,7 @@ fn profile_panel(
         ui.add_space(4.0);
         section_header(ui, "links", t);
         if profile.links.is_empty() {
-            ui.label(RichText::new("(none)").size(m::TYPE_SMALL).color(t.faint));
+            ui.label(RichText::new("(none)").size(m::TYPE_SMALL).color(t.muted));
         } else {
             // This frontend has no link-opening helper, so links are shown as
             // text instead of shelling out to a browser.
@@ -4649,7 +4896,7 @@ fn settings_label(
         let response = ui.label(RichText::new(label).size(m::SETTINGS_NAME).color(t.text));
         if let Some(tag) = tag {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(tag).size(m::SETTINGS_METADATA).color(t.faint));
+                ui.label(RichText::new(tag).size(m::SETTINGS_METADATA).color(t.muted));
             });
         }
         response
@@ -5032,7 +5279,7 @@ fn settings_nav(
                         ui.label(
                             RichText::new(tab.scope().label())
                                 .size(m::TYPE_MICRO)
-                                .color(t.faint),
+                                .color(t.muted),
                         );
                         ui.add_space(2.0);
                         previous_scope = Some(tab.scope());
@@ -5392,7 +5639,7 @@ fn preview_caption(ui: &mut egui::Ui, caption: &str, t: &theme::Palette) {
     ui.label(
         RichText::new(caption)
             .size(m::SETTINGS_METADATA)
-            .color(t.faint),
+            .color(t.muted),
     );
 }
 
@@ -5422,7 +5669,7 @@ fn preview_theme(ui: &mut egui::Ui, t: &theme::Palette) {
                 .color(t.text),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("12:04").size(m::TYPE_MICRO).color(t.faint));
+            ui.label(RichText::new("12:04").size(m::TYPE_MICRO).color(t.muted));
         });
     });
 }
@@ -5514,7 +5761,7 @@ fn preview_contrast(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         t,
     );
     ui.horizontal(|ui| {
-        ui.label(RichText::new("faint").size(m::TYPE_SMALL).color(t.faint));
+        ui.label(RichText::new("faint").size(m::TYPE_SMALL).color(t.muted));
         ui.label(RichText::new("muted").size(m::TYPE_SMALL).color(t.muted));
         ui.label(RichText::new("text").size(m::TYPE_SMALL).color(t.text));
     });
@@ -6185,7 +6432,7 @@ fn roles_tab(
         ui.label(
             RichText::new("-- no roles beyond @everyone --")
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
         );
     }
     for role in &roles {
@@ -6218,7 +6465,7 @@ fn roles_tab(
                     ui.label(
                         RichText::new(format!("p{:03}", role.position))
                             .size(m::SETTINGS_METADATA)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                 });
                 response
@@ -6274,7 +6521,7 @@ fn roles_tab(
                 ui.label(
                     RichText::new("p000")
                         .size(m::SETTINGS_METADATA)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
             });
             response
@@ -6427,7 +6674,7 @@ fn roles_tab(
             }
         ))
         .size(m::SETTINGS_METADATA)
-        .color(t.faint),
+        .color(t.muted),
     );
     ui.add_space(m::SETTINGS_NAME_DESC_GAP);
 
@@ -6640,7 +6887,7 @@ fn roles_tab(
             "reserved bits exist and are written correctly, but no write path checks them yet; the editor says so instead of offering a switch that does nothing.",
         )
         .size(m::SETTINGS_METADATA)
-        .color(t.faint),
+        .color(t.muted),
     );
 
     // 4. channel overrides ------------------------------------------------
@@ -6650,7 +6897,7 @@ fn roles_tab(
         ui.label(
             RichText::new("-- no channels to override --")
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
         );
     } else {
         let channel_id = state
@@ -6813,7 +7060,7 @@ fn roles_tab(
                     "deny wins within a level; the channel level runs after the category level, so a channel allow can re-allow a category deny.",
                 )
                 .size(m::SETTINGS_METADATA)
-                .color(t.faint),
+                .color(t.muted),
             );
         }
     }
@@ -6889,7 +7136,7 @@ fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme
         ui.label(
             RichText::new("-- no role or moderation events --")
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
         );
         return;
     }
@@ -6904,7 +7151,7 @@ fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme
                     format_time(entry.at)
                 ))
                 .size(m::SETTINGS_METADATA)
-                .color(t.faint),
+                .color(t.muted),
             );
             ui.label(
                 RichText::new(elide(&state.display_name(entry.actor), 18))
@@ -7012,9 +7259,10 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
             group(2, profile_presence_group),
         ],
         SettingsTab::Privacy => vec![
-            group(2, privacy_messages_group),
-            group(2, privacy_reach_group),
-            group(2, privacy_data_group),
+            group(5, privacy_messages_group),
+            group(4, privacy_data_group),
+            group(4, privacy_reach_group),
+            group(9, privacy_friends_group),
         ],
         SettingsTab::Notifications => vec![
             group(3, notifications_rows),
@@ -7035,11 +7283,10 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
             group(3, accessibility_planned_group),
         ],
         SettingsTab::VoiceVideo => vec![
-            group(5, voice_audio_group),
-            group(3, voice_camera_group),
+            group(9, voice_audio_group),
+            group(7, voice_camera_group),
             group(7, voice_screen_group),
-            #[cfg(feature = "unbacked-ui")]
-            group(12, voice_processing_group),
+            group(6, voice_encoding_group),
         ],
         SettingsTab::Keybinds => vec![
             group(2, keybinds_live_group),
@@ -7151,7 +7398,7 @@ fn profile_identity_group(
     ui.label(
         RichText::new("shown instead of your key")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
     row_divider(ui, t);
 
@@ -7186,7 +7433,7 @@ fn profile_identity_group(
             "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
         ))
         .size(m::TYPE_MICRO)
-        .color(t.faint),
+        .color(t.muted),
     );
     row_divider(ui, t);
 }
@@ -7224,6 +7471,7 @@ fn privacy_messages_group(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
+    section_header(ui, "direct messages", t);
     settings_label(ui, "allow non-friend dms", Some("simple"), t);
     let on = state.social.allow_non_friend_dms;
     if option_button(
@@ -7256,6 +7504,19 @@ fn privacy_messages_group(
         "not shown yet; read state is not reported",
         t,
     );
+
+    let blocked = state
+        .friends
+        .iter()
+        .filter(|entry| entry.state == FriendState::Blocked)
+        .count();
+    settings_label(ui, "blocked users", Some("simple"), t);
+    settings_value(
+        ui,
+        &format!("{blocked} blocked; manage them in the friends list"),
+        t,
+    );
+    row_divider(ui, t);
 }
 
 fn privacy_reach_group(
@@ -7264,6 +7525,7 @@ fn privacy_reach_group(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
+    section_header(ui, "requests and presence", t);
     settings_label(ui, "friend requests", Some("simple"), t);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -7317,28 +7579,56 @@ fn privacy_reach_group(
     row_divider(ui, t);
 }
 
-/// The friend list, its request actions, and adding someone from the selected
-/// commune. Every control is daemon-backed; a row that cannot act says why.
+/// Local data controls: streamer mode and the not-yet-available export/delete.
 fn privacy_data_group(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    let blocked = state
-        .friends
-        .iter()
-        .filter(|entry| entry.state == FriendState::Blocked)
-        .count();
-    settings_label(ui, "blocked users", Some("simple"), t);
-    settings_value(
+    section_header(ui, "your data", t);
+    settings_label(ui, "streamer mode", Some("simple"), t);
+    let streamer = state.streamer_mode;
+    if option_button(
         ui,
-        &format!("{blocked} blocked; manage them in the list below"),
+        if streamer {
+            "[ streamer: on ]"
+        } else {
+            "[ streamer: off ]"
+        },
+        "streamer mode",
+        streamer,
         t,
+    )
+    .clicked()
+    {
+        actions.push(Action::SetStreamerMode(!streamer));
+    }
+    ui.label(
+        RichText::new("hides invite addresses, codes and your id while sharing")
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
     );
     row_divider(ui, t);
 
-    settings_label(ui, "friends", Some("simple"), t);
+    planned_row(
+        ui,
+        "export or delete local data",
+        "export and whole-device delete are not available yet; a single commune can be deleted from its Overview",
+        t,
+    );
+}
+
+/// The friend list, its request actions, and adding someone from the selected
+/// commune. Every control is daemon-backed; a row that cannot act says why.
+fn privacy_friends_group(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    section_header(ui, "friends", t);
+    ui.add_space(4.0);
     if state.friends.is_empty() {
         ui.label(
             RichText::new("no friends yet. requests and accepted friendships appear here.")
@@ -7513,13 +7803,6 @@ fn privacy_data_group(
         }
     }
     row_divider(ui, t);
-
-    planned_row(
-        ui,
-        "export or delete local data",
-        "export and whole-device delete are not available yet; a single commune can be deleted from its Overview",
-        t,
-    );
 }
 
 /// Destructive commune lifecycle controls. "Delete" is local-only and hidden
@@ -7877,7 +8160,7 @@ fn voice_audio_group(
     ui.label(
         RichText::new("the microphone this window opens")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
     row_divider(ui, t);
 
@@ -7902,29 +8185,213 @@ fn voice_audio_group(
     ui.label(
         RichText::new("the speaker this window opens")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
     row_divider(ui, t);
 
-    settings_label(ui, "push-to-talk", Some("simple"), t);
+    settings_label(ui, "output volume", Some("simple"), t);
     ui.horizontal(|ui| {
-        let on = state.voice.push_to_talk;
-        let response = option_button(
-            ui,
-            if on { "[ ptt: on ]" } else { "[ ptt: off ]" },
-            "push-to-talk",
-            on,
-            t,
-        );
-        if response.clicked() {
-            actions.push(Action::SetPushToTalk(!on));
+        let current = state.voice.output_volume_percent.min(200);
+        if option_button(ui, "[ - ]", "decrease output volume", false, t).clicked() && current > 0 {
+            let next = current.saturating_sub(10);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
         }
-        ui.label(RichText::new("key: F8").size(m::TYPE_MICRO).color(t.faint));
+        ui.label(
+            RichText::new(format!("{current}%"))
+                .size(m::TYPE_SMALL)
+                .color(t.text),
+        );
+        if option_button(ui, "[ + ]", "increase output volume", false, t).clicked() && current < 200
+        {
+            let next = (current + 10).min(200);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
+        }
     });
     ui.label(
-        RichText::new("F8 transmits only while held; the key is fixed in this build")
+        RichText::new("speaker volume for the whole call")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "per-user volume", Some("simple"), t);
+    settings_value(ui, "right-click a member in the call", t);
+    ui.label(
+        RichText::new("sets one member's gain without changing the rest")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "input mode", Some("simple"), t);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (mode, label) in [
+            (ovvc_ipc::VoiceInputMode::OpenMicrophone, "open"),
+            (ovvc_ipc::VoiceInputMode::PushToTalk, "ptt F8"),
+            (ovvc_ipc::VoiceInputMode::VoiceActivity, "voice"),
+        ] {
+            let selected = state.voice.input.mode == mode;
+            let response = option_button(ui, label, &format!("input mode: {label}"), selected, t);
+            if response.clicked() && !selected {
+                let settings = ovvc_ipc::VoiceInputSettings {
+                    mode,
+                    ..state.voice.input.clone()
+                };
+                actions.push(Action::SetVoiceInput(settings));
+            }
+        }
+    });
+    ui.label(
+        RichText::new("open; F8 ptt; voice activity")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "input sensitivity", Some("simple"), t);
+    ui.horizontal(|ui| {
+        let current = state.voice.input.sensitivity_percent.min(100);
+        if option_button(ui, "[ - ]", "lower input sensitivity", false, t).clicked() && current > 0
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                sensitivity_percent: current.saturating_sub(10),
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        ui.label(
+            RichText::new(format!("{:.0} dB", -20.0 - 0.4 * f32::from(current)))
+                .size(m::TYPE_SMALL)
+                .color(t.text),
+        );
+        if option_button(ui, "[ + ]", "raise input sensitivity", false, t).clicked()
+            && current < 100
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                sensitivity_percent: (current + 10).min(100),
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+    });
+    ui.label(
+        RichText::new("threshold for the voice-activity gate")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
+    settings_label(ui, "audio processing", Some("simple"), t);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let gate = state.voice.input.noise_gate;
+        if option_button(
+            ui,
+            if gate {
+                "[ noise gate: on ]"
+            } else {
+                "[ noise gate: off ]"
+            },
+            "noise gate",
+            gate,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                noise_gate: !gate,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        let agc = state.voice.input.agc;
+        if option_button(
+            ui,
+            if agc {
+                "[ auto gain: on ]"
+            } else {
+                "[ auto gain: off ]"
+            },
+            "automatic gain",
+            agc,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                agc: !agc,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        let aec = state.voice.input.echo_cancellation;
+        if option_button(
+            ui,
+            if aec {
+                "[ echo cancel: on ]"
+            } else {
+                "[ echo cancel: off ]"
+            },
+            "echo cancellation",
+            aec,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                echo_cancellation: !aec,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        let push_to_mute = state.voice.input.push_to_mute;
+        if option_button(
+            ui,
+            if push_to_mute {
+                "[ push-to-mute: on ]"
+            } else {
+                "[ push-to-mute: off ]"
+            },
+            "push-to-mute",
+            push_to_mute,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                push_to_mute: !push_to_mute,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+        let priority = state.voice.input.priority_speaker;
+        if option_button(
+            ui,
+            if priority {
+                "[ priority: on ]"
+            } else {
+                "[ priority: off ]"
+            },
+            "priority speaker",
+            priority,
+            t,
+        )
+        .clicked()
+        {
+            let settings = ovvc_ipc::VoiceInputSettings {
+                priority_speaker: !priority,
+                ..state.voice.input.clone()
+            };
+            actions.push(Action::SetVoiceInput(settings));
+        }
+    });
+    ui.label(
+        RichText::new("hold F9 to mute; priority lowers others while you speak")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
     );
     row_divider(ui, t);
 
@@ -7934,6 +8401,42 @@ fn voice_audio_group(
     } else {
         ui.label(
             RichText::new("join a call to see the live input level")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        );
+    }
+    row_divider(ui, t);
+
+    settings_label(ui, "mic test", Some("simple"), t);
+    if state.voice.joined() {
+        let on = state.voice.mic_test;
+        if option_button(
+            ui,
+            if on {
+                "[ mic test: on ]"
+            } else {
+                "[ mic test: off ]"
+            },
+            "microphone loopback test",
+            on,
+            t,
+        )
+        .clicked()
+        {
+            actions.push(Action::SetMicTest(!on));
+        }
+        ui.label(
+            RichText::new(if on {
+                "playing your microphone back; nothing is sent while it runs"
+            } else {
+                "hear your microphone through the output device"
+            })
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+        );
+    } else {
+        ui.label(
+            RichText::new("join a call to run a microphone test")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
@@ -7969,11 +8472,66 @@ fn voice_camera_group(
             }
         });
         ui.label(
-            RichText::new(
-                "the camera reports its own resolution and frame rate; this picks the device",
-            )
-            .size(m::TYPE_MICRO)
-            .color(t.faint),
+            RichText::new("asks the camera for this mode; the driver may clamp it")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
+        );
+        row_divider(ui, t);
+
+        settings_label(ui, "camera resolution", Some("simple"), t);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (width, height, label) in [
+                (640u32, 480u32, "480p"),
+                (1280, 720, "720p"),
+                (1920, 1080, "1080p"),
+            ] {
+                let selected = options.camera_width == width && options.camera_height == height;
+                let response = option_button(
+                    ui,
+                    label,
+                    &format!("camera resolution: {label}"),
+                    selected,
+                    t,
+                );
+                if response.clicked() {
+                    update_video_options(state, actions, |options| {
+                        options.camera_width = width;
+                        options.camera_height = height;
+                    });
+                }
+            }
+        });
+        ui.label(
+            RichText::new("even sizes; the camera reports what it chose")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
+        );
+        row_divider(ui, t);
+
+        settings_label(ui, "camera frame rate", Some("simple"), t);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for fps in [15u32, 30, 60] {
+                let selected = options.camera_fps == fps;
+                let response = option_button(
+                    ui,
+                    &format!("{fps} fps"),
+                    &format!("camera frame rate: {fps} fps"),
+                    selected,
+                    t,
+                );
+                if response.clicked() {
+                    update_video_options(state, actions, |options| {
+                        options.camera_fps = fps;
+                    });
+                }
+            }
+        });
+        ui.label(
+            RichText::new("a live camera restarts when its mode changes")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
         );
         row_divider(ui, t);
 
@@ -8043,11 +8601,9 @@ fn voice_screen_group(
             }
         });
         ui.label(
-            RichText::new(
-                "fits the captured window or monitor inside the box; its shape is preserved",
-            )
-            .size(m::TYPE_MICRO)
-            .color(t.faint),
+            RichText::new("fits the source and keeps its shape")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
         );
         row_divider(ui, t);
 
@@ -8073,7 +8629,7 @@ fn voice_screen_group(
         ui.label(
             RichText::new("lower rates use less CPU and bandwidth")
                 .size(m::TYPE_MICRO)
-                .color(t.faint),
+                .color(t.muted),
         );
         row_divider(ui, t);
 
@@ -8111,13 +8667,39 @@ fn voice_screen_group(
             }
         });
         ui.label(
-            RichText::new(
-                "shared by the camera and screen encoder; a live capture restarts when it changes",
-            )
-            .size(m::TYPE_MICRO)
-            .color(t.faint),
+            RichText::new("shared by both encoders")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
         );
         row_divider(ui, t);
+
+        if state.supports_capability(ovvc_ipc::CAP_SCREEN_AUDIO) {
+            settings_label(ui, "share audio", Some("simple"), t);
+            let audio_on = options.screen_audio;
+            if option_button(
+                ui,
+                if audio_on {
+                    "[ audio: on ]"
+                } else {
+                    "[ audio: off ]"
+                },
+                "share audio",
+                audio_on,
+                t,
+            )
+            .clicked()
+            {
+                update_video_options(state, actions, |options| {
+                    options.screen_audio = !audio_on;
+                });
+            }
+            ui.label(
+                RichText::new("mixes the desktop monitor into your microphone")
+                    .size(m::TYPE_MICRO)
+                    .color(t.muted),
+            );
+            row_divider(ui, t);
+        }
 
         if let Some(author) = state.identity
             && state.voice.local_state(author).screen_share
@@ -8126,6 +8708,17 @@ fn voice_screen_group(
                 preview_texture(ui, state, author, ovvc_ipc::VideoSourceKind::Screen)
             {
                 video_preview(ui, &texture, t);
+                if option_button(
+                    ui,
+                    "[ fullscreen ]",
+                    "show the shared screen fullscreen",
+                    false,
+                    t,
+                )
+                .clicked()
+                {
+                    state.voice.screen_fullscreen = true;
+                }
             }
         } else {
             ui.label(
@@ -8151,77 +8744,108 @@ fn voice_screen_group(
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new(
-            "video choices apply to the next capture for this session; a live capture restarts when one changes.",
-        )
-        .size(m::TYPE_SMALL)
-        .color(t.muted),
+        RichText::new("applies to the next capture")
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
     );
 }
 
-#[cfg(feature = "unbacked-ui")]
-fn voice_processing_group(
+fn voice_encoding_group(
     ui: &mut egui::Ui,
-    _state: &mut AppState,
-    _actions: &mut Vec<Action>,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    section_header(ui, "audio processing", t);
-    planned_row(
-        ui,
-        "input mode",
-        "the open microphone and push-to-talk are the only modes today",
-        t,
+    section_header(ui, "encoding", t);
+    settings_label(ui, "codec", Some("live"), t);
+    settings_value(ui, "vp9 · the wire codec", t);
+    ui.label(
+        RichText::new("the transport packetises VP9; a hardware encoder must emit VP9")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
     );
-    planned_row(ui, "input sensitivity", "no input gain is exposed yet", t);
-    planned_row(
-        ui,
-        "microphone test",
-        "a capture loopback test is planned",
-        t,
-    );
-    planned_row(
-        ui,
-        "echo cancellation",
-        "the capture path has no echo canceller yet",
-        t,
-    );
-    planned_row(ui, "noise suppression", "no suppressor is exposed yet", t);
-    planned_row(ui, "automatic gain", "no automatic gain is exposed yet", t);
-    planned_row(ui, "output volume", "per-app output volume is planned", t);
-    planned_row(ui, "per-user volume", "per-member volume is planned", t);
+    row_divider(ui, t);
 
-    section_header(ui, "video processing", t);
-    planned_row(
+    settings_label(ui, "hardware acceleration", Some("simple"), t);
+    let on = state
+        .video_options
+        .as_ref()
+        .map(|options| options.hardware_accel)
+        .unwrap_or(false);
+    if option_button(
         ui,
-        "camera resolution",
-        "the camera reports its own size today",
-        t,
-    );
-    planned_row(
-        ui,
-        "camera frame rate",
-        "the camera reports its own rate today",
-        t,
-    );
-    planned_row(
-        ui,
-        "streamer mode",
-        "hiding personal details while sharing is planned",
-        t,
-    );
-    planned_row(
-        ui,
+        if on {
+            "[ hardware: on ]"
+        } else {
+            "[ hardware: off ]"
+        },
         "hardware acceleration",
-        "choosing the encoder is planned",
+        on,
         t,
+    )
+    .clicked()
+    {
+        update_video_options(state, actions, |options| {
+            options.hardware_accel = !on;
+        });
+    }
+    ui.label(
+        RichText::new("tries VAAPI or QSV vp9 first, then software libvpx-vp9")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
     );
-    planned_row(
-        ui,
-        "codec and bitrate",
-        "the encoder is fixed in this build",
-        t,
+    row_divider(ui, t);
+
+    settings_label(ui, "bitrate ceiling", Some("simple"), t);
+    let bitrate = state
+        .video_options
+        .as_ref()
+        .map(|options| options.bitrate_kbps)
+        .unwrap_or(0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (kbps, label) in [
+            (0u32, "auto"),
+            (1000, "1 Mbps"),
+            (2000, "2 Mbps"),
+            (4000, "4 Mbps"),
+        ] {
+            let selected = bitrate == kbps;
+            let response =
+                option_button(ui, label, &format!("bitrate ceiling: {label}"), selected, t);
+            if response.clicked() && !selected {
+                update_video_options(state, actions, |options| {
+                    options.bitrate_kbps = kbps;
+                });
+            }
+        }
+    });
+    ui.label(
+        RichText::new("auto keeps constant quality; a cap helps a weak link")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
     );
+    row_divider(ui, t);
+
+    settings_label(ui, "effective encoder", Some("live"), t);
+    let encoder = state
+        .video_status
+        .as_ref()
+        .map(|status| status.encoder.clone())
+        .unwrap_or_else(|| {
+            if state.voice.joined() {
+                "no capture running".to_string()
+            } else {
+                "join a call to start a capture".to_string()
+            }
+        });
+    settings_value(ui, &encoder, t);
+    ui.label(
+        RichText::new("the encoder that actually ran, including a software fallback")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
 }
 
 // --- keybinds --------------------------------------------------------------
@@ -8245,6 +8869,15 @@ fn keybinds_live_group(
             .color(t.muted),
     );
     row_divider(ui, t);
+
+    settings_label(ui, "push-to-mute key", Some("live"), t);
+    settings_value(ui, "F9", t);
+    ui.label(
+        RichText::new("hold it to silence the microphone without changing the mute flag")
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
 }
 
 #[cfg(feature = "unbacked-ui")]
@@ -8255,7 +8888,6 @@ fn keybinds_planned_group(
     t: &theme::Palette,
 ) {
     for (label, reason) in [
-        ("push-to-mute", "a separate mute key is planned"),
         ("mute", "a rebindable mute key is planned"),
         ("deafen", "a rebindable deafen key is planned"),
         ("camera", "a camera key is planned"),
@@ -8496,7 +9128,7 @@ fn network_transport_group(
     ui.label(
         RichText::new("these transport choices apply on the next connect or reconnect")
             .size(m::TYPE_MICRO)
-            .color(t.faint),
+            .color(t.muted),
     );
     row_divider(ui, t);
 }
@@ -8658,12 +9290,12 @@ fn network_address_group(
                 ui.label(
                     RichText::new(format!("client floor: {floor}"))
                         .size(m::TYPE_MICRO)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
                 ui.label(
                     RichText::new("view only")
                         .size(m::TYPE_MICRO)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
             }
         }
@@ -8860,10 +9492,17 @@ fn draw_settings_page(
                             .auto_shrink([false, false])
                             .max_width(content)
                             .show(ui, |ui| {
-                                settings_list(ui, state, actions, t, content, columns);
-                                ui.add_space(12.0);
-                                let rail = content.min(m::SETTINGS_RAIL_MAX);
-                                level_rail(ui, state, actions, t, rail);
+                                // The scroll area sits inside the horizontal
+                                // nav row, so its first child must state the
+                                // vertical flow explicitly; otherwise the rail
+                                // is placed beside the list and clips off the
+                                // right edge at 760.
+                                ui.vertical(|ui| {
+                                    settings_list(ui, state, actions, t, content, columns);
+                                    ui.add_space(12.0);
+                                    let rail = content.min(m::SETTINGS_RAIL_MAX);
+                                    level_rail(ui, state, actions, t, rail);
+                                });
                             });
                     });
                 });
@@ -8969,14 +9608,14 @@ fn setup_step_content(
                             "the commune is created on this machine and starts with a #general channel. it is not sent to a server.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                     ui.label(
                         RichText::new(
                             "after you finish, ovvc brings it online and shows the invite to send a friend.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                 }
                 WizardCommune::Join => {
@@ -8994,7 +9633,7 @@ fn setup_step_content(
                             "the friend's app must be running and their commune online while you join. the code is the whole invitation.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                 }
             }
@@ -9051,7 +9690,7 @@ fn setup_step_content(
                     MAX_PROFILE_ABOUT_BYTES
                 ))
                 .size(m::SETTINGS_METADATA)
-                .color(t.faint),
+                .color(t.muted),
             );
             ui.label(
                 RichText::new("published to the commune profile when setup finishes.")
@@ -9103,7 +9742,7 @@ fn setup_step_content(
                     ui.label(
                         RichText::new("no theme selected")
                             .size(m::TYPE_MICRO)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                 }
             }
@@ -9139,7 +9778,7 @@ fn setup_step_content(
             ui.label(
                 RichText::new("the app opens the default audio device; the call panel owns the live voice controls.")
                     .size(m::TYPE_SMALL)
-                    .color(t.faint),
+                    .color(t.muted),
             );
         }
         WizardStep::Network => {
@@ -9155,7 +9794,7 @@ fn setup_step_content(
                     "ovvc listens on the address above. a friend on the same network can reach it directly.",
                 )
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
             );
             row_divider(ui, t);
 
@@ -9171,7 +9810,7 @@ fn setup_step_content(
                     "a friend outside your network dials this. tick UPnP or NAT-PMP below to request a mapping, or forward the listen port manually and put the public IP or DNS name here.",
                 )
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
             );
             row_divider(ui, t);
 
@@ -9196,7 +9835,7 @@ fn setup_step_content(
                     "a relay can reserve a circuit for this connection; ovvc does not run a relay service, so leave this empty unless you have one.",
                 )
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
             );
             row_divider(ui, t);
 
@@ -9288,12 +9927,12 @@ fn setup_step_content(
                     "the review lists every choice, including the ones left off, so nothing is hidden.",
                 )
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
             );
             ui.label(
                 RichText::new("finish is enabled when the identity and theme steps are complete.")
                     .size(m::TYPE_SMALL)
-                    .color(t.faint),
+                    .color(t.muted),
             );
         }
     }
@@ -9415,7 +10054,7 @@ fn draw_setup_page(
             ui.label(
                 RichText::new("nothing is assumed")
                     .size(m::TYPE_MICRO)
-                    .color(t.faint),
+                    .color(t.muted),
             );
             ui.add_space(6.0);
             for candidate in WizardStep::steps() {
@@ -9734,7 +10373,7 @@ fn draw_network_map_page(
             section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
                 panel_ui.label(RichText::new(title).size(m::TYPE_SMALL).color(t.text));
-                panel_ui.label(RichText::new(subtitle).size(m::TYPE_MICRO).color(t.faint));
+                panel_ui.label(RichText::new(subtitle).size(m::TYPE_MICRO).color(t.muted));
             }
             panel_ui.add_space(6.0);
             for text in [
@@ -9751,7 +10390,7 @@ fn draw_network_map_page(
                     "the circle is the readable form of the same data as the TUI tree. solid links are direct.",
                 )
                 .size(m::TYPE_SMALL)
-                .color(t.faint),
+                .color(t.muted),
             );
         });
 }
@@ -9794,7 +10433,7 @@ fn draw_diagnostics_page(
                             "the error list keeps the codes and this screen keeps the log path. raw internal messages are never shown.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                     ui.add_space(6.0);
                     section_header(ui, "error classes", t);
@@ -9856,7 +10495,7 @@ fn draw_diagnostics_page(
                                 ui.label(
                                     RichText::new("-- no current alert --")
                                         .size(m::TYPE_MICRO)
-                                        .color(t.faint),
+                                        .color(t.muted),
                                 );
                             }
                         },
@@ -9889,7 +10528,7 @@ fn draw_diagnostics_page(
                             ui.label(
                                 RichText::new("log       (no bug has named a path this session)")
                                     .size(m::TYPE_MICRO)
-                                    .color(t.faint),
+                                    .color(t.muted),
                             );
                         }
                     }
@@ -9916,7 +10555,7 @@ fn draw_diagnostics_page(
                                 ui.label(
                                     RichText::new("not loaded yet")
                                         .size(m::TYPE_MICRO)
-                                        .color(t.faint),
+                                        .color(t.muted),
                                 );
                             }
                             Some(view) => {
@@ -9946,7 +10585,7 @@ fn draw_diagnostics_page(
                                 ui.label(
                                     RichText::new("view only")
                                         .size(m::TYPE_MICRO)
-                                        .color(t.faint),
+                                        .color(t.muted),
                                 );
                             }
                         }
@@ -9980,13 +10619,13 @@ fn draw_diagnostics_page(
                             "diagnostics is the only place for the log path and policy notes; the main chat stays clean.",
                         )
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("TUI / diagnostics: /status /config /policy, same data, text only")
                             .size(m::TYPE_SMALL)
-                            .color(t.faint),
+                            .color(t.muted),
                     );
                 });
         });
@@ -10024,7 +10663,7 @@ fn day_rule(ui: &mut egui::Ui, day: &str, t: &theme::Palette) {
         let (left, _) = ui.allocate_exact_size(egui::vec2(side, 1.0), Sense::hover());
         ui.painter()
             .hline(left.x_range(), left.center().y, Stroke::new(1.0, t.border));
-        ui.label(RichText::new(day).size(t.small).color(t.faint));
+        ui.label(RichText::new(day).size(t.small).color(t.muted));
         let (right, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
         if right.width() > 2.0 {

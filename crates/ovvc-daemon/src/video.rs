@@ -14,8 +14,8 @@ use std::time::Duration;
 use ovvc_core::{ChannelId, GuildId};
 use ovvc_ipc::VideoSourceKind;
 use ovvc_video::{
-    AutoEncoder, FfmpegSettings, ScreenSettings, ScreenStopper, VideoEncoder, VideoPipeline,
-    VideoSource, open_screen_with_stopper,
+    AutoEncoder, CameraSettings, FfmpegSettings, ScreenSettings, ScreenStopper, VideoEncoder,
+    VideoPipeline, VideoSource, open_screen_with_stopper,
 };
 
 /// How many encoded units this service will let wait for the daemon pump.
@@ -39,6 +39,8 @@ pub struct VideoServiceConfig {
     pub channel_id: ChannelId,
     pub source: VideoSourceKind,
     pub camera_index: usize,
+    /// Requested camera size and rate; the backend reports what it chose.
+    pub camera: CameraSettings,
     pub screen: ScreenSettings,
     pub keyframe_interval: u64,
     pub encoder: FfmpegSettings,
@@ -54,6 +56,8 @@ pub enum VideoServiceEvent {
         frame_rate_num: u32,
         frame_rate_den: u32,
         backend: String,
+        /// The encoder that actually ran, including a software fallback.
+        encoder: String,
     },
     Unit {
         timestamp_ms: u64,
@@ -152,6 +156,7 @@ fn run(
     let encoder =
         AutoEncoder::select(&info, &encoder_settings).map_err(|error| error.to_string())?;
     let backend = encoder.backend().to_string();
+    let encoder_name = encoder.detail().to_string();
     let mut pipeline =
         VideoPipeline::new(source, encoder).with_keyframe_interval(config.keyframe_interval.max(1));
     send(
@@ -163,6 +168,7 @@ fn run(
             frame_rate_num: info.frame_rate_num,
             frame_rate_den: info.frame_rate_den,
             backend,
+            encoder: encoder_name,
         },
     )?;
     let mut last_latency_ms = 0u64;
@@ -226,8 +232,8 @@ fn open_source(
 fn open_camera(
     config: &VideoServiceConfig,
 ) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
-    let camera =
-        ovvc_video::V4l2Camera::open(config.camera_index).map_err(|error| error.to_string())?;
+    let camera = ovvc_video::V4l2Camera::open_with(config.camera_index, config.camera)
+        .map_err(|error| error.to_string())?;
     Ok((Box::new(camera), None))
 }
 
@@ -235,7 +241,7 @@ fn open_camera(
 fn open_camera(
     config: &VideoServiceConfig,
 ) -> Result<(Box<dyn VideoSource>, Option<ScreenStopper>), String> {
-    let camera = ovvc_video::MediaFoundationCamera::open(config.camera_index)
+    let camera = ovvc_video::MediaFoundationCamera::open_with(config.camera_index, config.camera)
         .map_err(|error| error.to_string())?;
     Ok((Box::new(camera), None))
 }

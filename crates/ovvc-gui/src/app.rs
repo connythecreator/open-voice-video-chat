@@ -83,6 +83,10 @@ pub struct App {
     /// Whether this connection has asked for the audio device picker list.
     requested_audio_devices: bool,
     requested_video_options: bool,
+    /// Whether this connection has asked what the capture actually opened.
+    requested_video_status: bool,
+    /// Whether this connection has asked for the voice-input settings.
+    requested_voice_input: bool,
     /// Whether this connection has asked for the social settings and list.
     requested_social: bool,
     /// Whether this connection has asked for the relationship list.
@@ -124,6 +128,8 @@ pub struct App {
     /// Whether the local push-to-talk key is held, so a transition can be
     /// sent once instead of every frame.
     ptt_held: bool,
+    /// Whether the local push-to-mute key is held.
+    ptm_held: bool,
     /// The startup gate that owns the small load surface before the main
     /// window is allowed to draw.
     startup: Startup,
@@ -273,6 +279,7 @@ impl App {
         state.text_scale = ovvc_frontend::TextScale::load();
         state.increased_contrast = ovvc_frontend::IncreasedContrast::load().enabled();
         state.density = ovvc_frontend::Density::load();
+        state.streamer_mode = ovvc_frontend::load_streamer_mode();
         crate::preferences::install(
             &context.egui_ctx,
             state.text_scale,
@@ -312,6 +319,8 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_video_status: false,
+            requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
             requested_direct_messages: false,
@@ -330,6 +339,7 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            ptm_held: false,
             startup,
             startup_transitioned,
             startup_size: [380.0, 244.0],
@@ -366,6 +376,8 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_video_status: false,
+            requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
             requested_direct_messages: false,
@@ -384,6 +396,7 @@ impl App {
             first_run_connect_sent: false,
             first_run_invite_sent: false,
             ptt_held: false,
+            ptm_held: false,
             startup: Startup::disabled(),
             startup_transitioned: true,
             startup_size: [380.0, 244.0],
@@ -703,14 +716,19 @@ impl App {
     /// changes. The key is local device input, so it never becomes a roster
     /// flag.
     fn sync_push_to_talk(&mut self, ctx: &egui::Context) {
-        let key_down = ctx.input(|input| input.key_down(egui::Key::F8));
-        let wanted = key_down && self.state.voice.push_to_talk && self.state.voice.joined();
-        if wanted == self.ptt_held {
+        let (talk_key, mute_key) =
+            ctx.input(|input| (input.key_down(egui::Key::F8), input.key_down(egui::Key::F9)));
+        let joined = self.state.voice.joined();
+        let wanted = talk_key && self.state.voice.push_to_talk && joined;
+        let mute_wanted = mute_key
+            && self.state.voice.input.push_to_mute
+            && joined
+            && self.state.supports_capability(ovvc_ipc::CAP_VOICE_INPUT);
+        let (Some(guild_id), Some(channel_id)) = (self.state.voice.guild, self.state.voice.channel)
+        else {
             return;
-        }
-        if let (Some(guild_id), Some(channel_id)) =
-            (self.state.voice.guild, self.state.voice.channel)
-        {
+        };
+        if wanted != self.ptt_held {
             self.bridge.send(
                 Op::SetPushToTalkHeld {
                     guild_id,
@@ -719,8 +737,19 @@ impl App {
                 },
                 RequestTag::Other,
             );
+            self.ptt_held = wanted;
         }
-        self.ptt_held = wanted;
+        if mute_wanted != self.ptm_held {
+            self.bridge.send(
+                Op::SetPushToMuteHeld {
+                    guild_id,
+                    channel_id,
+                    held: mute_wanted,
+                },
+                RequestTag::Other,
+            );
+            self.ptm_held = mute_wanted;
+        }
     }
 
     /// Save the load surface once it has painted a settled frame. The short
@@ -820,6 +849,8 @@ impl App {
         self.requested_settings = false;
         self.requested_audio_devices = false;
         self.requested_video_options = false;
+        self.requested_video_status = false;
+        self.requested_voice_input = false;
         self.requested_social = false;
         self.requested_friends = false;
         self.requested_social = false;
@@ -925,6 +956,35 @@ impl App {
             self.state.video_options_stale = false;
             self.bridge
                 .send(Op::GetVideoOptions, RequestTag::VideoOptions);
+        }
+        // The effective encoder and the clamped camera mode are only known
+        // after a capture starts, so read them while the tab is open.
+        if (!self.requested_video_status || self.state.video_status_stale)
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self.state.supports_capability(CAP_VIDEO_OPTIONS)
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.voice.guild, self.state.voice.channel)
+        {
+            self.requested_video_status = true;
+            self.state.video_status_stale = false;
+            self.bridge.send(
+                Op::GetVideoStatus {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::VideoStatus,
+            );
+        }
+        // The voice-input mode and processing toggles are local, persisted by
+        // the daemon. The tab reads them once; a refused write marks them
+        // stale so the next frame asks again.
+        if (!self.requested_voice_input || self.state.voice.input_stale)
+            && self.state.supports_capability(ovvc_ipc::CAP_VOICE_INPUT)
+        {
+            self.requested_voice_input = true;
+            self.state.voice.input_stale = false;
+            self.bridge.send(Op::GetVoiceInput, RequestTag::VoiceInput);
         }
         // The social graph is small and drives the privacy tab and every
         // friend row, so it is read once per connection and after any refused
@@ -1933,6 +1993,12 @@ impl App {
                     eprintln!("ovvc-gui: could not save the detail level: {error}");
                 }
             }
+            Action::SetStreamerMode(on) => {
+                self.state.streamer_mode = on;
+                if let Err(error) = ovvc_frontend::save_streamer_mode(on) {
+                    eprintln!("ovvc-gui: could not save streamer mode: {error}");
+                }
+            }
             Action::SetReducedMotion(on) => {
                 self.state.reduced_motion = on;
                 if let Err(error) = ovvc_frontend::ReducedMotion::from_bool(on).save() {
@@ -2216,6 +2282,9 @@ impl App {
                     source,
                     on,
                 };
+                // The encoder and the clamped mode are only known once the
+                // capture starts; read them again on the next voice frame.
+                self.state.video_status_stale = true;
                 if on {
                     self.bridge.send(
                         Op::StartVideo {
@@ -2241,6 +2310,71 @@ impl App {
                     (self.state.voice.guild, self.state.voice.channel)
                 {
                     self.publish_voice_state(guild_id, channel_id);
+                }
+            }
+            Action::SetOutputVolume(volume) => {
+                let volume = volume.min(200);
+                self.state.voice.output_volume_percent = volume;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetOutputVolume {
+                            guild_id,
+                            channel_id,
+                            volume_percent: volume,
+                        },
+                        RequestTag::Other,
+                    );
+                }
+            }
+            Action::SetUserVolume {
+                author,
+                volume_percent,
+            } => {
+                let volume_percent = volume_percent.min(200);
+                self.state.voice.user_volumes.insert(author, volume_percent);
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetUserVolume {
+                            guild_id,
+                            channel_id,
+                            author,
+                            volume_percent,
+                        },
+                        RequestTag::Other,
+                    );
+                }
+            }
+            Action::SetVoiceInput(settings) => {
+                self.state.voice.input = settings.clone();
+                // The roster keeps the older two-state flag in step with the
+                // mode, so a 0.4 peer still knows when this member is on PTT.
+                self.state.voice.push_to_talk =
+                    settings.mode == ovvc_ipc::VoiceInputMode::PushToTalk;
+                self.bridge
+                    .send(Op::SetVoiceInput { settings }, RequestTag::VoiceInput);
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.publish_voice_state(guild_id, channel_id);
+                }
+            }
+            Action::SetMicTest(enabled) => {
+                self.state.voice.mic_test = enabled;
+                if let (Some(guild_id), Some(channel_id)) =
+                    (self.state.voice.guild, self.state.voice.channel)
+                {
+                    self.bridge.send(
+                        Op::SetMicTest {
+                            guild_id,
+                            channel_id,
+                            enabled,
+                        },
+                        RequestTag::Other,
+                    );
                 }
             }
             Action::SetAudioDevices {

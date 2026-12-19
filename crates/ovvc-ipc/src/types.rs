@@ -94,18 +94,16 @@ use crate::transport::Endpoint;
 /// old client that does not advertise the capability never receives them and
 /// an older daemon is never asked for one.
 ///
-/// Version 11.10 appends the friends and direct-message privacy ops
-/// (`ListFriends`, `GetSocialSettings`, `SetSocialSettings`,
-/// `SendFriendRequest`, `RespondFriendRequest`, `BlockPeer`, `UnblockPeer`),
-/// the `Reply::Friends`/`Reply::SocialSettings` payloads and the
-/// `DaemonEvent::FriendsChanged` refresh event, behind the daemon-only
-/// `social` capability. Every variant is appended, so no discriminant moves.
+/// The wire protocol line.
 ///
-/// Version 11.11 appends `Op::DeleteGuild` for deleting this device's local
-/// copy after leaving, behind the daemon-only `commune-delete` capability.
-pub const IPC_PROTOCOL: &str = "11.11";
-/// Numeric form of [`IPC_PROTOCOL`], encoded as `major * 10 + minor`, so 3.0
-/// is 30.
+/// From the 0.5 release it is the build's `major.minor`, taken from
+/// `CARGO_PKG_VERSION_MAJOR` and `CARGO_PKG_VERSION_MINOR`, so a release never
+/// ships a protocol string that disagrees with its version. This build speaks
+/// `0.5`; every 11.x peer is fenced at the handshake. The additive versions
+/// through 11.13 are recorded on [`IPC_VERSION`] below.
+pub const IPC_PROTOCOL: &str = "0.5";
+/// Numeric form of [`IPC_PROTOCOL`]: `major * 10 + minor`. The 0.5 line is `5`
+/// and moves with the build exactly as [`IPC_PROTOCOL`] does.
 ///
 /// A daemon and a client that disagree on the major refuse the handshake
 /// instead of misreading a request.
@@ -239,7 +237,15 @@ pub const IPC_PROTOCOL: &str = "11.11";
 ///    `social` capability, so no existing discriminant moves.
 /// 38: protocol 11.11. `Op::DeleteGuild` was appended behind the daemon-only
 ///    `commune-delete` capability.
-pub const IPC_VERSION: u16 = 38;
+/// 39: protocol 11.12. `Op::SetOutputVolume` was appended behind the
+///    `voice-audio` capability, so no existing discriminant moves.
+/// 40: protocol 11.13. `Op::SetUserVolume` was appended behind the
+///    `voice-audio` capability, so no existing discriminant moves.
+///
+/// The 0.5 line resets both numbers to track the build: `IPC_PROTOCOL` is
+/// `0.5` and `IPC_VERSION` is `5`. The 11.x entries above are the superseded
+/// counter; every 11.x peer is fenced at the handshake.
+pub const IPC_VERSION: u16 = 5;
 /// Frames larger than this are refused before allocation. It has to clear one
 /// whole attachment plus op overhead, because `PutBlob` carries the file in a
 /// single frame rather than teaching both ends a chunked upload protocol.
@@ -378,6 +384,20 @@ pub const CAP_SOCIAL: &str = "social";
 /// deliberately absent from [`CLIENT_CAPABILITIES`], so a new window still
 /// handshakes with an older daemon.
 pub const CAP_COMMUNE_DELETE: &str = "commune-delete";
+/// The daemon stores the local voice-input mode, sensitivity and processing
+/// toggles and applies them to a running call.
+///
+/// Advertised by the daemon only. A frontend checks it before sending
+/// [`Op::GetVoiceInput`] or [`Op::SetVoiceInput`], so an older daemon is never
+/// asked for an op it cannot decode.
+pub const CAP_VOICE_INPUT: &str = "voice-input";
+/// The daemon can mix the desktop monitor into the outgoing audio while a
+/// screen share runs.
+///
+/// Advertised only where the platform has a monitor source (Linux with
+/// PulseAudio or PipeWire). A frontend checks it before showing the share-audio
+/// toggle, so a build without the path never offers a dead control.
+pub const CAP_SCREEN_AUDIO: &str = "screen-audio";
 /// The stable refusal token a daemon uses when direct messages are restricted
 /// to friends. A frontend may match it without parsing a human sentence.
 pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
@@ -412,6 +432,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_VIDEO_OPTIONS,
     CAP_SOCIAL,
     CAP_COMMUNE_DELETE,
+    CAP_VOICE_INPUT,
+    CAP_SCREEN_AUDIO,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -697,15 +719,27 @@ pub struct AudioDeviceDto {
 /// The camera and screen capture settings the daemon applies to the next
 /// capture it starts.
 ///
-/// These are the only capture settings the current backends honour. The V4L2
-/// camera opens by index and picks its own native size and rate, so there is no
-/// camera width, height or fps here to pretend otherwise. `screen_quality` is
-/// the encoder CRF and is validated to a fixed range so a frontend cannot
-/// request a lossless or unintelligible stream.
+/// These are the only capture settings the current backends honour. The
+/// camera asks its driver for the configured size and rate and reports what
+/// the driver actually chose, because a driver may clamp to its nearest mode.
+/// `screen_quality` is the encoder CRF and is validated to a fixed range so a
+/// frontend cannot request a lossless or unintelligible stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoOptions {
-    /// V4L2 camera index passed to the capture backend.
+    /// V4L2 or Media Foundation camera index passed to the capture backend.
     pub camera_index: u32,
+    /// Requested camera width in pixels; even and non-zero.
+    pub camera_width: u32,
+    /// Requested camera height in pixels; even and non-zero.
+    pub camera_height: u32,
+    /// Requested camera frame rate; 1 to 120.
+    pub camera_fps: u32,
+    /// Try a hardware VP9 encoder before the software one. The daemon reports
+    /// the encoder that actually ran through [`Op::GetVideoStatus`].
+    pub hardware_accel: bool,
+    /// Optional video bitrate ceiling in kbps; `0` keeps constant quality.
+    pub bitrate_kbps: u32,
     /// Maximum screen capture box width; the frame preserves the source
     /// aspect and is fitted inside this box. Even and non-zero.
     pub screen_width: u32,
@@ -718,6 +752,10 @@ pub struct VideoOptions {
     pub screen_cursor: bool,
     /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
     pub screen_quality: u8,
+    /// Mix the desktop monitor into the outgoing audio while screen sharing.
+    /// Backed on Linux where a PulseAudio/PipeWire monitor exists; the
+    /// `screen-audio` capability tells a frontend whether to offer it.
+    pub screen_audio: bool,
 }
 
 /// The smallest CRF a screen capture may ask for.
@@ -729,11 +767,17 @@ impl Default for VideoOptions {
     fn default() -> Self {
         Self {
             camera_index: 0,
+            camera_width: 640,
+            camera_height: 480,
+            camera_fps: 30,
+            hardware_accel: true,
+            bitrate_kbps: 0,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
             screen_cursor: true,
             screen_quality: 35,
+            screen_audio: false,
         }
     }
 }
@@ -744,13 +788,30 @@ impl VideoOptions {
     /// The configuration applies the same rules at load time; this is the live
     /// setter's gate so a bad picker value never reaches a capture thread.
     pub fn validate(&self) -> Result<(), String> {
-        for (label, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+        for (label, value) in [
+            ("screen_width", self.screen_width),
+            ("screen_height", self.screen_height),
+            ("camera_width", self.camera_width),
+            ("camera_height", self.camera_height),
+        ] {
             if value == 0 {
-                return Err(format!("screen_{label} must be non-zero"));
+                return Err(format!("{label} must be non-zero"));
             }
             if !value.is_multiple_of(2) {
-                return Err(format!("screen_{label} must be even, got {value}"));
+                return Err(format!("{label} must be even, got {value}"));
             }
+        }
+        if self.camera_fps == 0 || self.camera_fps > 120 {
+            return Err(format!(
+                "camera_fps must be 1 to 120, got {}",
+                self.camera_fps
+            ));
+        }
+        if self.bitrate_kbps > 50_000 {
+            return Err(format!(
+                "bitrate_kbps must be at most 50000, got {}",
+                self.bitrate_kbps
+            ));
         }
         if self.screen_fps == 0 {
             return Err("screen_fps must be non-zero".to_string());
@@ -763,6 +824,112 @@ impl VideoOptions {
         }
         Ok(())
     }
+}
+
+/// How the microphone decides whether a captured frame is sent.
+///
+/// This is local device state, never published to the call roster. The older
+/// `push_to_talk` roster flag is still sent for the two modes that had one, so
+/// a 0.4 peer keeps its existing marker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoiceInputMode {
+    /// Send every frame while unmuted.
+    #[default]
+    OpenMicrophone,
+    /// Send only while the push-to-talk key is held.
+    PushToTalk,
+    /// Send only while the speaking detector hears voice.
+    VoiceActivity,
+}
+
+impl VoiceInputMode {
+    /// Every mode in settings order.
+    pub const ALL: [VoiceInputMode; 3] = [
+        VoiceInputMode::OpenMicrophone,
+        VoiceInputMode::PushToTalk,
+        VoiceInputMode::VoiceActivity,
+    ];
+
+    /// The stable lowercase name stored in `voice-input.json`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            VoiceInputMode::OpenMicrophone => "open",
+            VoiceInputMode::PushToTalk => "push-to-talk",
+            VoiceInputMode::VoiceActivity => "voice-activity",
+        }
+    }
+
+    /// Map the stable name back to a mode.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "open" | "open-mic" | "open-microphone" => Some(VoiceInputMode::OpenMicrophone),
+            "push-to-talk" | "ptt" => Some(VoiceInputMode::PushToTalk),
+            "voice-activity" | "vad" => Some(VoiceInputMode::VoiceActivity),
+            _ => None,
+        }
+    }
+}
+
+/// The local voice-input settings the daemon persists and applies to a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceInputSettings {
+    /// How the microphone decides whether a frame is sent.
+    pub mode: VoiceInputMode,
+    /// Voice-activity sensitivity, `0..=100`; higher opens on quieter voice.
+    pub sensitivity_percent: u8,
+    /// Zero frames quieter than the voice-activity threshold.
+    pub noise_gate: bool,
+    /// Bring quiet frames up toward the automatic gain target.
+    pub agc: bool,
+    /// Subtract the speaker echo from the microphone before encoding.
+    pub echo_cancellation: bool,
+    /// Hold F9 to silence the microphone without changing the roster flag.
+    pub push_to_mute: bool,
+    /// Lower every remote member while the local detector hears voice.
+    pub priority_speaker: bool,
+}
+
+impl Default for VoiceInputSettings {
+    fn default() -> Self {
+        Self {
+            mode: VoiceInputMode::OpenMicrophone,
+            sensitivity_percent: 50,
+            noise_gate: false,
+            agc: false,
+            echo_cancellation: false,
+            push_to_mute: true,
+            priority_speaker: false,
+        }
+    }
+}
+
+impl VoiceInputSettings {
+    /// Reject a sensitivity the daemon cannot store.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.sensitivity_percent > 100 {
+            return Err(format!(
+                "voice input sensitivity must be 0-100%, got {}",
+                self.sensitivity_percent
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a running capture actually opened.
+///
+/// A capture backend may clamp the requested camera mode, and a hardware
+/// encoder may be unavailable, so this is the truth a frontend should show
+/// instead of repeating the requested [`VideoOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStatus {
+    /// The encoder that actually ran, for example `ffmpeg libvpx-vp9`.
+    pub encoder: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
 }
 
 /// A guild's sidebar: categories plus every channel with its kind resolved.
@@ -1320,6 +1487,62 @@ pub enum Op {
     DeleteGuild {
         guild_id: GuildId,
     },
+    /// Set the master output gain for the local member's call, as a
+    /// percentage of unity (`0..=200`). Appended after [`Op::DeleteGuild`] and
+    /// gated by [`CAP_VOICE_AUDIO`]. The caller's own mix is adjusted; the
+    /// value is not published to the roster.
+    SetOutputVolume {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        volume_percent: u16,
+    },
+    /// Set one remote author's playback gain in the local member's call, as a
+    /// percentage of unity (`0..=200`). Appended after [`Op::SetOutputVolume`]
+    /// and gated by [`CAP_VOICE_AUDIO`]. It scales only that member's frames
+    /// in the mix; it is never published to the roster.
+    SetUserVolume {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        author: AuthorId,
+        volume_percent: u16,
+    },
+    /// Turn the local microphone loopback test on or off for a call. Appended
+    /// after [`Op::SetUserVolume`] and gated by [`CAP_VOICE_AUDIO`]. While on,
+    /// the daemon plays the microphone back through the speaker, keeps the
+    /// network path silent and suppresses remote playback.
+    SetMicTest {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        enabled: bool,
+    },
+    /// Read the persisted voice-input settings. Answers
+    /// [`Reply::VoiceInput`]. Appended after [`Op::SetMicTest`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    GetVoiceInput,
+    /// Replace the persisted voice-input settings and apply them to the
+    /// running call, if any. Answers [`Reply::VoiceInput`] with the values now
+    /// in force. Appended after [`Op::GetVoiceInput`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    SetVoiceInput {
+        settings: VoiceInputSettings,
+    },
+    /// Read what a running capture actually opened, `None` when this daemon
+    /// has no capture for the call. Answers [`Reply::VideoStatus`]. Appended
+    /// after [`Op::SetVoiceInput`] and gated by [`CAP_VIDEO_OPTIONS`].
+    GetVideoStatus {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    /// Tell the local audio service whether the push-to-mute key is held.
+    ///
+    /// This is device input, not roster state: it never changes the published
+    /// mute flag. Appended after [`Op::GetVideoStatus`] and gated by
+    /// [`CAP_VOICE_INPUT`].
+    SetPushToMuteHeld {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        held: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1417,6 +1640,12 @@ pub enum Reply {
     /// The local privacy settings, from [`Op::GetSocialSettings`] and
     /// [`Op::SetSocialSettings`]. Appended after [`Reply::Friends`].
     SocialSettings(SocialSettings),
+    /// The local voice-input settings in force, from [`Op::GetVoiceInput`] and
+    /// [`Op::SetVoiceInput`]. Appended after [`Reply::SocialSettings`].
+    VoiceInput(VoiceInputSettings),
+    /// What a running capture actually opened, from [`Op::GetVideoStatus`].
+    /// Appended after [`Reply::VoiceInput`].
+    VideoStatus(Option<VideoStatus>),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -1800,15 +2029,14 @@ mod tests {
 
     #[test]
     fn the_current_wire_shape_is_fenced_from_every_older_major() {
-        assert_eq!(IPC_PROTOCOL, "11.11");
-        assert_eq!(IPC_VERSION, 38);
-        assert_eq!(protocol_major(IPC_PROTOCOL), Some(11));
-        // A 10.x daemon's `VoiceAudioStats` has no hybrid media-key fields, so
-        // both the audio event and the welcome are unsafe to decode from an
-        // older peer. Every older major stays fenced for the same reason.
+        assert_eq!(IPC_PROTOCOL, "0.5");
+        assert_eq!(IPC_VERSION, 5);
+        assert_eq!(protocol_major(IPC_PROTOCOL), Some(0));
+        // The 0.5 line is a fresh baseline: every 11.x peer is fenced at the
+        // handshake, and so is every older major.
         for older in [
-            "10.5", "10.0", "9.5", "9.4", "9.3", "9.0", "8.0", "7.0", "6.0", "5.0", "4.0", "3.1",
-            "2.0", "1.0",
+            "11.13", "11.12", "11.11", "11.9", "11.0", "10.5", "10.0", "9.5", "9.4", "9.3", "9.0",
+            "8.0", "7.0", "6.0", "5.0", "4.0", "3.1", "2.0", "1.0",
         ] {
             assert_ne!(
                 protocol_major(older),
@@ -1816,9 +2044,23 @@ mod tests {
                 "{older} must be fenced"
             );
         }
-        // An 11.0 client and an 11.y daemon share a major and keep talking.
-        assert_eq!(protocol_major("11.0"), protocol_major(IPC_PROTOCOL));
-        assert_eq!(protocol_major("11.9"), protocol_major(IPC_PROTOCOL));
+        // A 0.5 client and a 0.6 daemon share a major and keep talking.
+        assert_eq!(protocol_major("0.6"), protocol_major(IPC_PROTOCOL));
+    }
+
+    #[test]
+    fn the_wire_version_tracks_the_build_version() {
+        assert_eq!(
+            IPC_PROTOCOL,
+            concat!(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR")
+            )
+        );
+        let major: u16 = env!("CARGO_PKG_VERSION_MAJOR").parse().expect("major");
+        let minor: u16 = env!("CARGO_PKG_VERSION_MINOR").parse().expect("minor");
+        assert_eq!(IPC_VERSION, major * 10 + minor);
     }
 
     #[test]
@@ -2209,9 +2451,76 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_profile_fields_are_in_protocol_11() {
-        assert_eq!(IPC_PROTOCOL, "11.11");
-        assert_eq!(IPC_VERSION, 38);
+    fn the_audio_profile_fields_are_in_the_current_protocol() {
+        assert_eq!(IPC_PROTOCOL, "0.5");
+        assert_eq!(IPC_VERSION, 5);
+    }
+
+    #[test]
+    fn the_voice_input_ops_roundtrip() {
+        let settings = VoiceInputSettings {
+            mode: VoiceInputMode::VoiceActivity,
+            sensitivity_percent: 70,
+            noise_gate: true,
+            agc: true,
+            echo_cancellation: true,
+            push_to_mute: false,
+            priority_speaker: true,
+        };
+        let get = Op::GetVoiceInput;
+        assert_eq!(roundtrip(&get), get);
+        let set = Op::SetVoiceInput {
+            settings: settings.clone(),
+        };
+        assert_eq!(roundtrip(&set), set);
+        let reply = Reply::VoiceInput(settings.clone());
+        assert_eq!(roundtrip(&reply), reply);
+        assert_eq!(settings.validate(), Ok(()));
+    }
+
+    #[test]
+    fn voice_input_mode_names_round_trip() {
+        for mode in VoiceInputMode::ALL {
+            assert_eq!(VoiceInputMode::parse(mode.name()), Some(mode));
+        }
+        assert_eq!(
+            VoiceInputMode::parse("VAD"),
+            Some(VoiceInputMode::VoiceActivity)
+        );
+        assert!(VoiceInputMode::parse("whistle").is_none());
+        assert_eq!(
+            VoiceInputSettings {
+                sensitivity_percent: 101,
+                ..VoiceInputSettings::default()
+            }
+            .validate(),
+            Err("voice input sensitivity must be 0-100%, got 101".to_string())
+        );
+    }
+
+    #[test]
+    fn the_output_volume_ops_roundtrip() {
+        let master = Op::SetOutputVolume {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            volume_percent: 150,
+        };
+        assert_eq!(roundtrip(&master), master);
+
+        let per_user = Op::SetUserVolume {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            author: AuthorId([9u8; 32]),
+            volume_percent: 50,
+        };
+        assert_eq!(roundtrip(&per_user), per_user);
+
+        let mic_test = Op::SetMicTest {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            enabled: true,
+        };
+        assert_eq!(roundtrip(&mic_test), mic_test);
     }
 
     #[test]
@@ -2460,11 +2769,17 @@ mod tests {
 
         let options = VideoOptions {
             camera_index: 2,
+            camera_width: 1280,
+            camera_height: 720,
+            camera_fps: 30,
+            hardware_accel: true,
+            bitrate_kbps: 2000,
             screen_width: 1280,
             screen_height: 720,
             screen_fps: 30,
             screen_cursor: false,
             screen_quality: 28,
+            screen_audio: true,
         };
         let set = Op::SetVideoOptions {
             options: options.clone(),
@@ -2473,6 +2788,28 @@ mod tests {
 
         let reply = Reply::VideoOptions(options);
         assert_eq!(roundtrip(&reply), reply);
+
+        let status = VideoStatus {
+            encoder: "ffmpeg libvpx-vp9".to_string(),
+            width: 1280,
+            height: 720,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+        };
+        let get = Op::GetVideoStatus {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+        };
+        assert_eq!(roundtrip(&get), get);
+        let reply = Reply::VideoStatus(Some(status));
+        assert_eq!(roundtrip(&reply), reply);
+
+        let push_to_mute = Op::SetPushToMuteHeld {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+            held: true,
+        };
+        assert_eq!(roundtrip(&push_to_mute), push_to_mute);
     }
 
     #[test]
@@ -2498,6 +2835,16 @@ mod tests {
             ..VideoOptions::default()
         };
         assert!(options.validate().is_err(), "zero fps accepted");
+        options = VideoOptions {
+            camera_width: 641,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "odd camera width accepted");
+        options = VideoOptions {
+            camera_fps: 0,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "zero camera fps accepted");
         options = VideoOptions {
             screen_quality: VIDEO_QUALITY_MIN - 1,
             ..VideoOptions::default()
