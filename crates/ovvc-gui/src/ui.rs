@@ -9186,10 +9186,17 @@ fn draw_settings_page(
                             .auto_shrink([false, false])
                             .max_width(content)
                             .show(ui, |ui| {
-                                settings_list(ui, state, actions, t, content, columns);
-                                ui.add_space(12.0);
-                                let rail = content.min(m::SETTINGS_RAIL_MAX);
-                                level_rail(ui, state, actions, t, rail);
+                                // The scroll area sits inside the horizontal
+                                // nav row, so its first child must state the
+                                // vertical flow explicitly; otherwise the rail
+                                // is placed beside the list and clips off the
+                                // right edge at 760.
+                                ui.vertical(|ui| {
+                                    settings_list(ui, state, actions, t, content, columns);
+                                    ui.add_space(12.0);
+                                    let rail = content.min(m::SETTINGS_RAIL_MAX);
+                                    level_rail(ui, state, actions, t, rail);
+                                });
                             });
                     });
                 });

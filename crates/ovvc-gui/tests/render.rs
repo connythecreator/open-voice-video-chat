@@ -3489,6 +3489,29 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     }
 }
 
+/// The narrow layout puts the level rail below the list inside the scroll
+/// area. It must not be placed beside the list, where it clips off the right
+/// edge of a 760-wide window.
+#[test]
+fn the_settings_rail_stays_inside_a_760_window() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        [760.0, 480.0],
+    );
+    harness.run();
+    let rect = harness
+        .query_all_by_label("detail level (global)")
+        .next()
+        .expect("the level rail is missing")
+        .rect();
+    assert!(
+        rect.right() <= 760.0,
+        "the level rail clipped the 760 window: {rect:?}"
+    );
+}
+
 /// One datum, one home. A setting row must not be drawn on two tabs, and the
 /// old profile duplicates (theme, notifications, connection) must stay gone.
 #[test]
