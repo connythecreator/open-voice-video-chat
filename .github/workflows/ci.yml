@@ -20,12 +20,23 @@ jobs:
   linux:
     name: Linux, fmt, check, clippy and tests
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
     steps:
-      - name: Check out
+      - name: Check out ovvc
         uses: actions/checkout@v4
         with:
+          path: ovvc
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -118,10 +129,21 @@ jobs:
   msrv:
     name: Minimum supported Rust version
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
     steps:
-      - name: Check out
+      - name: Check out ovvc
         uses: actions/checkout@v4
         with:
+          path: ovvc
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
           persist-credentials: false
 
       - name: Install system dependencies

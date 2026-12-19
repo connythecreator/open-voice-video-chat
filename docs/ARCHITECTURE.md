@@ -11,6 +11,22 @@ The design goal is that a commune keeps working when no other member is
 reachable. Networking is an optimisation for convergence and presence, not a
 precondition for reading or writing.
 
+## Repositories
+
+The system is built from four repositories over a fixed sibling checkout:
+
+| Repository | Contents |
+| --- | --- |
+| `ovvc` | daemon, client facade, CLI, TUI, GUI, plugin host, IRC gateway, audio, video and RTC |
+| `ovvc-utils` | the foundation: core, crypto, config, erasure, store, nat, media types, control, ipc, client-api, remote and net |
+| `ovvc-server` | relay and multi-guild host |
+| `ovvc-sdk` | documented client SDK over the daemon IPC |
+
+`ovvc-utils` depends on no other repository. The other three depend on it by
+path over `OVVC/{ovvc,ovvc-utils,ovvc-server,ovvc-sdk}`. The server is a
+headless multi-guild node built from `ovvc-net::node` and one `ovvc-store` root
+per guild. The SDK speaks `ovvc-ipc` through `ovvc-remote`.
+
 ## Process model
 
 One **daemon** per user and data directory owns the identity, the redb store
@@ -52,7 +68,9 @@ line becomes an ordinary event signed by the daemon's author.
 ## Crate map
 
 The workspace is split so that a frontend, a storage backend and a transport
-can each be replaced without dragging the others along.
+can each be replaced without dragging the others along. The foundation crates
+in the table below (`ovvc-core` through `ovvc-net`) live in the sibling
+`ovvc-utils` repository; the rest live here.
 
 | Crate | Responsibility |
 | --- | --- |
