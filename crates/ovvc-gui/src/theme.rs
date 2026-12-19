@@ -161,7 +161,7 @@ impl Palette {
         visuals.window_fill = self.panel;
         visuals.faint_bg_color = self.panel;
         visuals.extreme_bg_color = self.input;
-        visuals.code_bg_color = self.code_bg;
+        visuals.code.bg_color = self.code_bg;
         visuals.override_text_color = Some(self.text);
         // Draw text selection over the selection background: in the dark
         // presets that is the accent (reverse video), while paper uses a light
@@ -174,7 +174,8 @@ impl Palette {
         visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         visuals.window_shadow = egui::Shadow::NONE;
         visuals.popup_shadow = egui::Shadow::NONE;
-        visuals.striped = false;
+        visuals.table.striped = false;
+        visuals.grid.striped = false;
 
         let widgets = &mut visuals.widgets;
         widgets.noninteractive.bg_fill = self.panel;

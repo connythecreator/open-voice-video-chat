@@ -1976,7 +1976,7 @@ pub(crate) fn draw_call_stage(
         let aspect = texture
             .as_ref()
             .map(|texture| {
-                let [width, height] = texture.size();
+                let [width, height] = texture.resolution();
                 width as f32 / height.max(1) as f32
             })
             .unwrap_or_else(|| {
@@ -2069,7 +2069,7 @@ pub(crate) fn draw_call_stage(
         let aspect = texture
             .as_ref()
             .map(|texture| {
-                let [width, height] = texture.size();
+                let [width, height] = texture.resolution();
                 width as f32 / height.max(1) as f32
             })
             .unwrap_or_else(|| {
@@ -2985,7 +2985,7 @@ pub(crate) fn avatar_tile(
     );
 
     if let Some(image) = image {
-        let source = image.size_vec2();
+        let source = image.resolution_vec2();
         let side = source.x.min(source.y).max(1.0);
         let u = ((source.x - side) / 2.0) / source.x.max(1.0);
         let v = ((source.y - side) / 2.0) / source.y.max(1.0);
@@ -4047,7 +4047,7 @@ fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &th
 /// the source is off; the caller shows the plain "preview appears while…"
 /// note instead.
 fn video_preview(ui: &mut egui::Ui, texture: &egui::TextureHandle, t: &theme::Palette) {
-    let [width, height] = texture.size();
+    let [width, height] = texture.resolution();
     let aspect = width as f32 / height.max(1) as f32;
     let size = fit_within_size(egui::vec2(ui.available_width().min(320.0), 240.0), aspect);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
