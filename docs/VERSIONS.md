@@ -73,7 +73,9 @@ sets `IPC_PROTOCOL` to the build's `major.minor` (0.5 here, with `IPC_VERSION`
 5), appends `Op::DeleteGuild`, `Op::EmojiList`, `Op::SetOutputVolume`,
 `Op::SetUserVolume` (the volume ops behind the existing `voice-audio`
 capability), `Op::GetVoiceInput` and `Op::SetVoiceInput` (behind the new
-`voice-input` capability), and fences every 11.x peer at the handshake.
+`voice-input` capability), and `Op::GetVideoStatus` (behind the existing
+`video-options` capability). The new `screen-audio` capability is advertised
+only where the monitor path exists. Every 11.x peer is fenced at the handshake.
 
 Hybrid event signatures did **not** move `EVENT_VERSION` or
 `SIGNATURE_ENVELOPE_VERSION`. The signature is outside the signed body, so the

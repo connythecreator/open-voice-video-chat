@@ -202,6 +202,12 @@ pub struct AudioEngine {
     agc: bool,
     /// The smoothed gain the automatic gain controller last applied.
     agc_gain: f32,
+    /// Subtract the speaker echo from the microphone before encoding.
+    echo_cancellation: bool,
+    /// The adaptive filter behind that subtraction.
+    aec: crate::aec::EchoCanceller,
+    /// Desktop audio mixed into the outgoing stream while screen sharing.
+    screen_audio: Option<crate::screen_audio::ScreenAudio>,
     /// Reused capture-processing buffer, so a toggle allocates once, not per
     /// frame.
     processed_frame: Vec<i16>,
@@ -271,6 +277,9 @@ impl AudioEngine {
             noise_gate: false,
             agc: false,
             agc_gain: 1.0,
+            echo_cancellation: false,
+            aec: crate::aec::EchoCanceller::new(),
+            screen_audio: None,
             processed_frame: Vec::new(),
             speaking: false,
             detector: SpeakingDetector::new(),
@@ -384,6 +393,7 @@ impl AudioEngine {
     /// held frame, so playback trails the mix by exactly that amount.
     fn write_delayed(&mut self, samples: &[i16]) -> Result<()> {
         if self.playback_delay_frames == 0 {
+            self.aec.push_reference(samples);
             return self.backend.write_playback(samples);
         }
         self.delay_queue.push_back(samples.to_vec());
@@ -392,9 +402,13 @@ impl AudioEngine {
                 .delay_queue
                 .pop_front()
                 .expect("a queue longer than the delay is not empty");
+            // The canceller follows what the speaker actually renders, so it
+            // is fed here rather than at the mixer.
+            self.aec.push_reference(&frame);
             self.backend.write_playback(&frame)
         } else {
             let silence = vec![0i16; samples.len()];
+            self.aec.push_reference(&silence);
             self.backend.write_playback(&silence)
         }
     }
@@ -521,12 +535,56 @@ impl AudioEngine {
         self.agc
     }
 
+    /// Subtract the speaker echo from the microphone before encoding.
+    ///
+    /// Enabling the canceller resets its learned path, so a filter trained on
+    /// an earlier speaker or room cannot subtract the wrong signal.
+    pub fn set_echo_cancellation(&mut self, enabled: bool) {
+        self.echo_cancellation = enabled;
+        if enabled {
+            self.aec.reset();
+        }
+    }
+
+    /// Whether the echo canceller is on.
+    pub const fn echo_cancellation(&self) -> bool {
+        self.echo_cancellation
+    }
+
+    /// Start or stop mixing the desktop monitor into the outgoing stream.
+    ///
+    /// Opening the monitor can fail on a machine with no PulseAudio/PipeWire
+    /// monitor, so the caller reports the error and leaves the call running.
+    pub fn set_screen_audio(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            if self.screen_audio.is_none() {
+                self.screen_audio = Some(crate::screen_audio::ScreenAudio::open()?);
+            }
+        } else {
+            self.screen_audio = None;
+        }
+        Ok(())
+    }
+
+    /// Whether a desktop-audio capture is attached.
+    pub const fn screen_audio(&self) -> bool {
+        self.screen_audio.is_some()
+    }
+
     /// Apply every input setting at once, as one settings-pane write does.
-    pub fn set_input(&mut self, mode: InputMode, sensitivity: u8, noise_gate: bool, agc: bool) {
+    pub fn set_input(
+        &mut self,
+        mode: InputMode,
+        sensitivity: u8,
+        noise_gate: bool,
+        agc: bool,
+        echo_cancellation: bool,
+    ) {
         self.set_input_mode(mode);
         self.set_input_sensitivity(sensitivity);
         self.set_noise_gate(noise_gate);
         self.set_agc(agc);
+        self.set_echo_cancellation(echo_cancellation);
     }
 
     /// The gate the current mode and older push-to-talk flag describe.
@@ -645,7 +703,7 @@ impl AudioEngine {
     /// pipeline's `Gain` node is applied before encoding, and the timestamp
     /// advances by one frame only when a packet is actually sent.
     pub fn pump_capture(&mut self) -> Result<Option<MediaPacket>> {
-        let Some(frame) = self.backend.read_capture()? else {
+        let Some(mut frame) = self.backend.read_capture()? else {
             return Ok(None);
         };
 
@@ -666,26 +724,58 @@ impl AudioEngine {
             return Ok(None);
         }
 
-        if self.muted {
+        // Desktop audio is independent of the microphone gate: a muted member
+        // can still send the shared screen's sound, and voice-activity must not
+        // gate it.
+        let screen = self
+            .screen_audio
+            .as_mut()
+            .and_then(|audio| audio.next_frame(frame.len()));
+
+        if self.muted && screen.is_none() {
             // Drain the source but never queue muted audio for encoding.
             return Ok(None);
         }
-        self.speaking = self.detector.push(&frame);
 
-        // The detector still ran for the UI; the mode, not the detector alone,
-        // decides whether audio leaves the machine.
-        let gate_open = match self.effective_input_mode() {
-            InputMode::OpenMic => true,
-            InputMode::PushToTalk => self.push_to_talk_held,
-            InputMode::VoiceActivity => self.speaking,
+        let gate_open = if self.muted {
+            false
+        } else {
+            // The canceller follows the full capture stream, not only the
+            // frames the gate forwards, so it keeps converging while the user
+            // is quiet.
+            if self.echo_cancellation {
+                self.aec.process(&mut frame);
+            }
+            self.speaking = self.detector.push(&frame);
+            // The detector still ran for the UI; the mode, not the detector
+            // alone, decides whether the microphone leaves the machine.
+            match self.effective_input_mode() {
+                InputMode::OpenMic => true,
+                InputMode::PushToTalk => self.push_to_talk_held,
+                InputMode::VoiceActivity => self.speaking,
+            }
         };
-        if !gate_open {
+        if !gate_open && screen.is_none() {
             return Ok(None);
         }
 
         let gain = pipeline_gain(&self.config.capture_pipeline);
         let mut processed = std::mem::take(&mut self.processed_frame);
-        self.process_capture(&frame, gain, &mut processed);
+        if gate_open {
+            self.process_capture(&frame, gain, &mut processed);
+        } else {
+            processed.clear();
+            processed.resize(frame.len(), 0);
+        }
+        if let Some(mut screen) = screen {
+            if screen.len() != processed.len() {
+                screen.resize(processed.len(), 0);
+            }
+            for (mixed, extra) in processed.iter_mut().zip(screen) {
+                let sum = i32::from(*mixed) + i32::from(extra);
+                *mixed = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            }
+        }
         let encoded = self.encoder.encode(&processed);
         // Put the buffer back even when the encoder rejects a frame, so a
         // transient codec failure does not force an allocation on the next
@@ -1459,6 +1549,41 @@ mod tests {
         assert!(
             out.iter().all(|&sample| sample > 300),
             "the controller must amplify a frame below its target"
+        );
+    }
+
+    #[test]
+    fn screen_audio_sends_while_the_microphone_is_muted() {
+        let mut engine = engine(NullBackend::silent(config()));
+        engine.screen_audio = Some(crate::screen_audio::ScreenAudio::test_with_samples(
+            vec![1200i16; 960],
+        ));
+        // Set the gate directly: `set_muted` would also pause the null device.
+        engine.muted = true;
+        let packet = engine
+            .pump_capture()
+            .expect("capture")
+            .expect("screen audio must send while the microphone is muted");
+        let mut decoder = crate::codec::OpusDecoder::new(48_000, 20).expect("decoder");
+        let pcm = decoder.decode(&packet.payload).expect("decode");
+        assert!(
+            pcm.iter().any(|sample| *sample != 0),
+            "the shared audio reached the encoder as silence"
+        );
+    }
+
+    #[test]
+    fn a_closed_microphone_gate_sends_screen_audio_alone() {
+        let mut engine = engine(NullBackend::with_tone(config(), 1_000.0));
+        engine.screen_audio = Some(crate::screen_audio::ScreenAudio::test_with_samples(
+            vec![900i16; 960],
+        ));
+        engine.set_push_to_talk(true);
+        // The key is up, so the microphone is gated out, but the share is not.
+        let packet = engine.pump_capture().expect("capture");
+        assert!(
+            packet.is_some(),
+            "screen audio must not be gated by push-to-talk"
         );
     }
 

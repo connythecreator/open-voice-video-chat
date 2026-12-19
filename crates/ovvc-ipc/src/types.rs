@@ -391,6 +391,13 @@ pub const CAP_COMMUNE_DELETE: &str = "commune-delete";
 /// [`Op::GetVoiceInput`] or [`Op::SetVoiceInput`], so an older daemon is never
 /// asked for an op it cannot decode.
 pub const CAP_VOICE_INPUT: &str = "voice-input";
+/// The daemon can mix the desktop monitor into the outgoing audio while a
+/// screen share runs.
+///
+/// Advertised only where the platform has a monitor source (Linux with
+/// PulseAudio or PipeWire). A frontend checks it before showing the share-audio
+/// toggle, so a build without the path never offers a dead control.
+pub const CAP_SCREEN_AUDIO: &str = "screen-audio";
 /// The stable refusal token a daemon uses when direct messages are restricted
 /// to friends. A frontend may match it without parsing a human sentence.
 pub const DM_FRIENDS_ONLY: &str = "DM_FRIENDS_ONLY";
@@ -426,6 +433,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_SOCIAL,
     CAP_COMMUNE_DELETE,
     CAP_VOICE_INPUT,
+    CAP_SCREEN_AUDIO,
 ];
 
 /// Everything this build's client can render, including capabilities only a
@@ -711,15 +719,25 @@ pub struct AudioDeviceDto {
 /// The camera and screen capture settings the daemon applies to the next
 /// capture it starts.
 ///
-/// These are the only capture settings the current backends honour. The V4L2
-/// camera opens by index and picks its own native size and rate, so there is no
-/// camera width, height or fps here to pretend otherwise. `screen_quality` is
-/// the encoder CRF and is validated to a fixed range so a frontend cannot
-/// request a lossless or unintelligible stream.
+/// These are the only capture settings the current backends honour. The
+/// camera asks its driver for the configured size and rate and reports what
+/// the driver actually chose, because a driver may clamp to its nearest mode.
+/// `screen_quality` is the encoder CRF and is validated to a fixed range so a
+/// frontend cannot request a lossless or unintelligible stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoOptions {
-    /// V4L2 camera index passed to the capture backend.
+    /// V4L2 or Media Foundation camera index passed to the capture backend.
     pub camera_index: u32,
+    /// Requested camera width in pixels; even and non-zero.
+    pub camera_width: u32,
+    /// Requested camera height in pixels; even and non-zero.
+    pub camera_height: u32,
+    /// Requested camera frame rate; 1 to 120.
+    pub camera_fps: u32,
+    /// Try a hardware VP9 encoder before the software one. The daemon reports
+    /// the encoder that actually ran through [`Op::GetVideoStatus`].
+    pub hardware_accel: bool,
     /// Maximum screen capture box width; the frame preserves the source
     /// aspect and is fitted inside this box. Even and non-zero.
     pub screen_width: u32,
@@ -732,6 +750,10 @@ pub struct VideoOptions {
     pub screen_cursor: bool,
     /// Encoder constant quality (CRF), from 20 (best) to 45 (smallest).
     pub screen_quality: u8,
+    /// Mix the desktop monitor into the outgoing audio while screen sharing.
+    /// Backed on Linux where a PulseAudio/PipeWire monitor exists; the
+    /// `screen-audio` capability tells a frontend whether to offer it.
+    pub screen_audio: bool,
 }
 
 /// The smallest CRF a screen capture may ask for.
@@ -743,11 +765,16 @@ impl Default for VideoOptions {
     fn default() -> Self {
         Self {
             camera_index: 0,
+            camera_width: 640,
+            camera_height: 480,
+            camera_fps: 30,
+            hardware_accel: true,
             screen_width: 1920,
             screen_height: 1080,
             screen_fps: 15,
             screen_cursor: true,
             screen_quality: 35,
+            screen_audio: false,
         }
     }
 }
@@ -758,13 +785,24 @@ impl VideoOptions {
     /// The configuration applies the same rules at load time; this is the live
     /// setter's gate so a bad picker value never reaches a capture thread.
     pub fn validate(&self) -> Result<(), String> {
-        for (label, value) in [("width", self.screen_width), ("height", self.screen_height)] {
+        for (label, value) in [
+            ("screen_width", self.screen_width),
+            ("screen_height", self.screen_height),
+            ("camera_width", self.camera_width),
+            ("camera_height", self.camera_height),
+        ] {
             if value == 0 {
-                return Err(format!("screen_{label} must be non-zero"));
+                return Err(format!("{label} must be non-zero"));
             }
             if !value.is_multiple_of(2) {
-                return Err(format!("screen_{label} must be even, got {value}"));
+                return Err(format!("{label} must be even, got {value}"));
             }
+        }
+        if self.camera_fps == 0 || self.camera_fps > 120 {
+            return Err(format!(
+                "camera_fps must be 1 to 120, got {}",
+                self.camera_fps
+            ));
         }
         if self.screen_fps == 0 {
             return Err("screen_fps must be non-zero".to_string());
@@ -835,6 +873,8 @@ pub struct VoiceInputSettings {
     pub noise_gate: bool,
     /// Bring quiet frames up toward the automatic gain target.
     pub agc: bool,
+    /// Subtract the speaker echo from the microphone before encoding.
+    pub echo_cancellation: bool,
 }
 
 impl Default for VoiceInputSettings {
@@ -844,6 +884,7 @@ impl Default for VoiceInputSettings {
             sensitivity_percent: 50,
             noise_gate: false,
             agc: false,
+            echo_cancellation: false,
         }
     }
 }
@@ -859,6 +900,21 @@ impl VoiceInputSettings {
         }
         Ok(())
     }
+}
+
+/// What a running capture actually opened.
+///
+/// A capture backend may clamp the requested camera mode, and a hardware
+/// encoder may be unavailable, so this is the truth a frontend should show
+/// instead of repeating the requested [`VideoOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStatus {
+    /// The encoder that actually ran, for example `ffmpeg libvpx-vp9`.
+    pub encoder: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
 }
 
 /// A guild's sidebar: categories plus every channel with its kind resolved.
@@ -1455,6 +1511,13 @@ pub enum Op {
     SetVoiceInput {
         settings: VoiceInputSettings,
     },
+    /// Read what a running capture actually opened, `None` when this daemon
+    /// has no capture for the call. Answers [`Reply::VideoStatus`]. Appended
+    /// after [`Op::SetVoiceInput`] and gated by [`CAP_VIDEO_OPTIONS`].
+    GetVideoStatus {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1555,6 +1618,9 @@ pub enum Reply {
     /// The local voice-input settings in force, from [`Op::GetVoiceInput`] and
     /// [`Op::SetVoiceInput`]. Appended after [`Reply::SocialSettings`].
     VoiceInput(VoiceInputSettings),
+    /// What a running capture actually opened, from [`Op::GetVideoStatus`].
+    /// Appended after [`Reply::VoiceInput`].
+    VideoStatus(Option<VideoStatus>),
 }
 
 /// Why a remote message was raised to the frontends as a notification.
@@ -2372,6 +2438,7 @@ mod tests {
             sensitivity_percent: 70,
             noise_gate: true,
             agc: true,
+            echo_cancellation: true,
         };
         let get = Op::GetVoiceInput;
         assert_eq!(roundtrip(&get), get);
@@ -2675,11 +2742,16 @@ mod tests {
 
         let options = VideoOptions {
             camera_index: 2,
+            camera_width: 1280,
+            camera_height: 720,
+            camera_fps: 30,
+            hardware_accel: true,
             screen_width: 1280,
             screen_height: 720,
             screen_fps: 30,
             screen_cursor: false,
             screen_quality: 28,
+            screen_audio: true,
         };
         let set = Op::SetVideoOptions {
             options: options.clone(),
@@ -2687,6 +2759,21 @@ mod tests {
         assert_eq!(roundtrip(&set), set);
 
         let reply = Reply::VideoOptions(options);
+        assert_eq!(roundtrip(&reply), reply);
+
+        let status = VideoStatus {
+            encoder: "ffmpeg libvpx-vp9".to_string(),
+            width: 1280,
+            height: 720,
+            frame_rate_num: 30,
+            frame_rate_den: 1,
+        };
+        let get = Op::GetVideoStatus {
+            guild_id: GuildId([3u8; 32]),
+            channel_id: ChannelId([4u8; 16]),
+        };
+        assert_eq!(roundtrip(&get), get);
+        let reply = Reply::VideoStatus(Some(status));
         assert_eq!(roundtrip(&reply), reply);
     }
 
@@ -2713,6 +2800,16 @@ mod tests {
             ..VideoOptions::default()
         };
         assert!(options.validate().is_err(), "zero fps accepted");
+        options = VideoOptions {
+            camera_width: 641,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "odd camera width accepted");
+        options = VideoOptions {
+            camera_fps: 0,
+            ..VideoOptions::default()
+        };
+        assert!(options.validate().is_err(), "zero camera fps accepted");
         options = VideoOptions {
             screen_quality: VIDEO_QUALITY_MIN - 1,
             ..VideoOptions::default()

@@ -75,6 +75,7 @@ fn context_for_tag(tag: &RequestTag) -> Option<&'static str> {
         | RequestTag::DmVoiceState { .. } => Some("dm call"),
         RequestTag::AudioDevices => Some("audio devices"),
         RequestTag::VideoOptions => Some("video"),
+        RequestTag::VideoStatus => Some("video"),
         RequestTag::VoiceInput => Some("voice input"),
         _ => None,
     }
@@ -287,6 +288,8 @@ pub enum RequestTag {
     AudioDevices,
     /// The camera and screen capture tuning.
     VideoOptions,
+    /// What a running capture actually opened.
+    VideoStatus,
     /// The local voice-input mode, sensitivity and processing toggles.
     VoiceInput,
     /// Leave a commune's roster.
@@ -2447,6 +2450,11 @@ pub struct AppState {
     /// A video-options write was refused, so the next frame re-reads the
     /// daemon's values instead of keeping the optimistic copy.
     pub video_options_stale: bool,
+    /// What a running capture actually opened, from `Op::GetVideoStatus`.
+    pub video_status: Option<ovvc_ipc::VideoStatus>,
+    /// A status read is outstanding, or the capture changed and it must be
+    /// read again.
+    pub video_status_stale: bool,
     /// The capture and playback devices currently selected. Empty until the
     /// daemon answers, and the UI treats an empty name as `default`.
     pub capture_device: String,
@@ -4020,6 +4028,10 @@ impl AppState {
             (RequestTag::VideoOptions, Reply::VideoOptions(options)) => {
                 self.video_options = Some(options);
                 self.video_options_stale = false;
+            }
+            (RequestTag::VideoStatus, Reply::VideoStatus(status)) => {
+                self.video_status = status;
+                self.video_status_stale = false;
             }
             (RequestTag::VoiceInput, Reply::VoiceInput(settings)) => {
                 // The roster's older two-state flag follows the stored mode, so

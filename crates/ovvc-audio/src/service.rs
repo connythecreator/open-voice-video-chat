@@ -82,6 +82,8 @@ pub struct AudioCallConfig {
     pub noise_gate: bool,
     /// Bring quiet frames up toward the automatic gain target.
     pub agc: bool,
+    /// Subtract the speaker echo from the microphone before encoding.
+    pub echo_cancellation: bool,
     /// Where the service publishes media, speaking, stats and lifecycle
     /// events.
     pub events: broadcast::Sender<AudioEventEnvelope>,
@@ -108,6 +110,7 @@ impl std::fmt::Debug for AudioCallConfig {
             .field("input_sensitivity", &self.input_sensitivity)
             .field("noise_gate", &self.noise_gate)
             .field("agc", &self.agc)
+            .field("echo_cancellation", &self.echo_cancellation)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -201,7 +204,10 @@ pub enum AudioCommand {
         sensitivity: u8,
         noise_gate: bool,
         agc: bool,
+        echo_cancellation: bool,
     },
+    /// Mix the desktop monitor into the outgoing stream while screen sharing.
+    SetScreenAudio(bool),
     /// Close the device and end the service thread.
     Stop,
 }
@@ -299,7 +305,9 @@ enum ServiceCommand {
         sensitivity: u8,
         noise_gate: bool,
         agc: bool,
+        echo_cancellation: bool,
     },
+    SetScreenAudio(bool),
     Stop,
 }
 
@@ -380,12 +388,15 @@ impl AudioHandle {
                 sensitivity,
                 noise_gate,
                 agc,
+                echo_cancellation,
             } => ServiceCommand::SetInput {
                 mode,
                 sensitivity,
                 noise_gate,
                 agc,
+                echo_cancellation,
             },
+            AudioCommand::SetScreenAudio(enabled) => ServiceCommand::SetScreenAudio(enabled),
             AudioCommand::Stop => ServiceCommand::Stop,
         };
         self.control.send(command).map_err(|_| stopped())?;
@@ -521,6 +532,7 @@ fn service_loop(
         config.input_sensitivity,
         config.noise_gate,
         config.agc,
+        config.echo_cancellation,
     );
 
     let events = config.events.clone();
@@ -591,6 +603,8 @@ fn drive(
     let mut input_sensitivity = config.input_sensitivity;
     let mut noise_gate = config.noise_gate;
     let mut agc = config.agc;
+    let mut echo_cancellation = config.echo_cancellation;
+    let mut screen_audio_on = false;
     let mut playback_delay_ms = 0u64;
 
     loop {
@@ -652,6 +666,8 @@ fn drive(
                         input_sensitivity,
                         noise_gate,
                         agc,
+                        echo_cancellation,
+                        screen_audio_on,
                     ) {
                         // A bad picker choice must not kill a live call. The
                         // old engine is still running; tell the frontend why
@@ -686,12 +702,28 @@ fn drive(
                     sensitivity,
                     noise_gate: next_noise_gate,
                     agc: next_agc,
+                    echo_cancellation: next_echo_cancellation,
                 }) => {
                     input_mode = mode;
                     input_sensitivity = sensitivity.min(100);
                     noise_gate = next_noise_gate;
                     agc = next_agc;
-                    engine.set_input(input_mode, input_sensitivity, noise_gate, agc);
+                    echo_cancellation = next_echo_cancellation;
+                    engine.set_input(
+                        input_mode,
+                        input_sensitivity,
+                        noise_gate,
+                        agc,
+                        echo_cancellation,
+                    );
+                }
+                Ok(ServiceCommand::SetScreenAudio(enabled)) => {
+                    if let Err(error) = engine.set_screen_audio(enabled) {
+                        screen_audio_on = false;
+                        let _ = events.send(envelope(AudioEvent::Error(error.to_string())));
+                    } else {
+                        screen_audio_on = enabled;
+                    }
                 }
                 Ok(ServiceCommand::Playback(samples)) => {
                     // An empty mix is a valid tick with nothing ready; it must
@@ -778,6 +810,8 @@ fn switch_devices(
     input_sensitivity: u8,
     noise_gate: bool,
     agc: bool,
+    echo_cancellation: bool,
+    screen_audio_on: bool,
 ) -> std::result::Result<(), String> {
     let previous = (
         config.engine.capture_device.clone(),
@@ -816,7 +850,18 @@ fn switch_devices(
     next.set_push_to_talk(push_to_talk);
     next.set_push_to_talk_held(push_to_talk_held);
     next.set_output_volume(output_volume);
-    next.set_input(input_mode, input_sensitivity, noise_gate, agc);
+    next.set_input(
+        input_mode,
+        input_sensitivity,
+        noise_gate,
+        agc,
+        echo_cancellation,
+    );
+    if screen_audio_on && let Err(error) = next.set_screen_audio(true) {
+        // A monitor that cannot reopen must not fail the device switch; the
+        // microphone still works and the next share can try again.
+        let _ = error;
+    }
     // The new device is open, so the old one can be closed and replaced.
     let _ = engine.shutdown();
     *engine = next;
@@ -913,6 +958,7 @@ mod tests {
             input_sensitivity: 50,
             noise_gate: false,
             agc: false,
+            echo_cancellation: false,
             events,
             generation: 0,
         }

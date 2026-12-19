@@ -32,6 +32,26 @@ version may change a wire format and refuse an older peer at the boundary.
 * **Streamer mode.** A privacy switch hides invite addresses, invite codes and
   the local author id while the window is shared, persists the choice beside
   the other presentation preferences, and marks the top bar while it is on.
+* **Camera tuning.** The camera settings ask the driver for an even width,
+  height and frame rate (480p/720p/1080p at 15/30/60 fps). V4L2 applies the
+  format and interval; Media Foundation requests the media type. Both report
+  the mode the driver actually chose, and a change restarts only the camera
+  capture.
+* **Echo cancellation.** A sparse normalised-LMS filter subtracts the speaker
+  echo from the captured frame before Opus, using the rendered playback as its
+  reference. Adaptation pauses on frame-level double talk. It is a real filter,
+  not a toggle that only changes a setting.
+* **Hardware encoder selection.** Video options gained a hardware-acceleration
+  switch. The daemon tries a VP9 VAAPI or QSV encoder first and falls back to
+  software `libvpx-vp9`; `Op::GetVideoStatus` reports the encoder and mode that
+  actually ran.
+* **Screen-share audio.** While sharing the screen, the daemon can open the
+  default sink's PulseAudio/PipeWire monitor, decode it to 48 kHz mono and sum
+  it into the outgoing opus stream. The `screen-audio` capability is advertised
+  only where the path exists, and a missing monitor fails without stopping the
+  call.
+* **Persisted video options.** Camera, screen, encoder and share-audio choices
+  now live in `video-options.json`, seeded from `[video]` on first start.
 
 ### Changed
 

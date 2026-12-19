@@ -884,6 +884,22 @@ impl AutoEncoder {
         } else {
             format!("{} has no {} encoder", settings.binary, settings.codec)
         };
+        // A hardware encoder that cannot start must not drop the call to a
+        // different wire codec. Retry the software VP9 encoder that the video
+        // transport actually carries before considering the AV1 fallback.
+        if settings.codec != "libvpx-vp9" {
+            let mut software = settings.clone();
+            software.codec = "libvpx-vp9".to_string();
+            software.extra_args.clear();
+            if ffmpeg_supports_encoder(&software.binary, &software.codec)
+                && let Ok(encoder) = FfmpegEncoder::new(info, software)
+            {
+                return Ok(Self {
+                    inner: Box::new(encoder),
+                    detail: format!("ffmpeg libvpx-vp9 ({reason})"),
+                });
+            }
+        }
         let (inner, backend) = pure_fallback(info, settings)?;
         Ok(Self {
             inner,

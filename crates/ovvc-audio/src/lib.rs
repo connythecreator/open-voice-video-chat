@@ -25,12 +25,14 @@
 //!
 //! [`FrameCodec`]: ovvc_media::loopback::FrameCodec
 
+pub mod aec;
 pub mod backend;
 pub mod codec;
 pub mod engine;
 pub mod error;
 pub mod hub_mixer;
 pub mod pipeline_config;
+pub mod screen_audio;
 pub mod service;
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -44,6 +46,7 @@ pub mod wasapi;
 #[cfg(target_os = "linux")]
 pub mod alsa;
 
+pub use aec::EchoCanceller;
 pub use backend::{
     AudioBackend, AudioDevice, BackendKind, BackendStats, DeviceDirection, EngineConfig,
     NullBackend, alsa_compiled, backend_candidates, build_backend, build_backend_with_tone,
@@ -60,6 +63,7 @@ pub use hub_mixer::{
 pub use pipeline_config::{PipelineConfig, default_pipelines};
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub use pipewire::PipeWireBackend;
+pub use screen_audio::ScreenAudio;
 pub use service::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
     SendOutcome, spawn,

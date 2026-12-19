@@ -83,6 +83,8 @@ pub struct App {
     /// Whether this connection has asked for the audio device picker list.
     requested_audio_devices: bool,
     requested_video_options: bool,
+    /// Whether this connection has asked what the capture actually opened.
+    requested_video_status: bool,
     /// Whether this connection has asked for the voice-input settings.
     requested_voice_input: bool,
     /// Whether this connection has asked for the social settings and list.
@@ -315,6 +317,7 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_video_status: false,
             requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
@@ -370,6 +373,7 @@ impl App {
             requested_settings: false,
             requested_audio_devices: false,
             requested_video_options: false,
+            requested_video_status: false,
             requested_voice_input: false,
             requested_social: false,
             requested_friends: false,
@@ -825,6 +829,7 @@ impl App {
         self.requested_settings = false;
         self.requested_audio_devices = false;
         self.requested_video_options = false;
+        self.requested_video_status = false;
         self.requested_voice_input = false;
         self.requested_social = false;
         self.requested_friends = false;
@@ -931,6 +936,25 @@ impl App {
             self.state.video_options_stale = false;
             self.bridge
                 .send(Op::GetVideoOptions, RequestTag::VideoOptions);
+        }
+        // The effective encoder and the clamped camera mode are only known
+        // after a capture starts, so read them while the tab is open.
+        if (!self.requested_video_status || self.state.video_status_stale)
+            && self.state.screen == ScreenView::Settings
+            && self.state.settings_tab == SettingsTab::VoiceVideo
+            && self.state.supports_capability(CAP_VIDEO_OPTIONS)
+            && let (Some(guild_id), Some(channel_id)) =
+                (self.state.voice.guild, self.state.voice.channel)
+        {
+            self.requested_video_status = true;
+            self.state.video_status_stale = false;
+            self.bridge.send(
+                Op::GetVideoStatus {
+                    guild_id,
+                    channel_id,
+                },
+                RequestTag::VideoStatus,
+            );
         }
         // The voice-input mode and processing toggles are local, persisted by
         // the daemon. The tab reads them once; a refused write marks them
@@ -2238,6 +2262,9 @@ impl App {
                     source,
                     on,
                 };
+                // The encoder and the clamped mode are only known once the
+                // capture starts; read them again on the next voice frame.
+                self.state.video_status_stale = true;
                 if on {
                     self.bridge.send(
                         Op::StartVideo {

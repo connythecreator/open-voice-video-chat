@@ -105,10 +105,12 @@ daemon capability report claims only `opus`, so a frontend must not assume
 either tier is available. Profile sets are still negotiated deterministically
 from the roster, which is what the later tiers will use.
 
-A `Video` or `Screen` packet kind exists in the format, and VP8 is named when a
-member asks for video, but there is no capture, track, screen-share operation
-or live video codec path in v0.1. The video engine descriptor is a capability
-statement only.
+A `Video` or `Screen` packet kind carries a VP9 access unit. Camera capture
+uses V4L2 on Linux and Media Foundation on Windows; screen capture uses the
+xdg-desktop-portal or X11 FFmpeg path on Linux and GDI on Windows. The encoder
+is VP9 because the RTP packetiser and the str0m path carry VP9 only. Camera
+size and frame rate are requested through `VideoOptions` and the backend reports
+the mode its driver actually chose.
 
 ## Jitter buffer and speaking detection
 
@@ -259,8 +261,11 @@ playback side without tearing down audio state.
 
 ## Limits
 
-* No video capture, video track, screen share or live video codec path. Video
-  is a descriptor and a negotiated name only.
+* No AV1 or H.264 on the wire. The video path is VP9 only, including the
+  hardware encoder choice (VAAPI or QSV VP9; there is no NVENC VP9).
+* Screen-share audio captures the desktop monitor on Linux only. A build with
+  no PulseAudio or PipeWire monitor advertises no `screen-audio` capability and
+  keeps the call running without it.
 * No live Codec 2 or 8 kHz path. The lower voice profiles are types for future
   work, not a shipped backend.
 * No per-message ratchet and no explicit key confirmation. An install of the
@@ -268,7 +273,7 @@ playback side without tearing down audio state.
 * No STUN or TURN and no IPv6 ICE candidates in this phase. The manager gathers
   IPv4 host and loopback candidates only, and rejects a non-empty `ice_servers`
   or `force_relay` instead of silently falling back.
-* No simulcast and no multi-resolution video, because there is no video path.
+* No simulcast or multi-resolution video: one VP9 layer per capture.
 * One audio device per daemon. Two clients on one machine share the microphone
   and speaker, so a repeatable call test uses the null backend and separate
   processes.
