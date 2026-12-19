@@ -1238,6 +1238,8 @@ pub struct VoiceUi {
     /// The design-review source picker is open. Gated behind `unbacked-ui` in
     /// the UI because the daemon cannot enumerate displays or windows.
     pub source_picker_open: bool,
+    /// The shared screen is shown over the whole window.
+    pub screen_fullscreen: bool,
 }
 
 impl Default for VoiceUi {
@@ -1258,6 +1260,7 @@ impl Default for VoiceUi {
             user_volumes: HashMap::new(),
             mic_test: false,
             source_picker_open: false,
+            screen_fullscreen: false,
         }
     }
 }
@@ -1277,6 +1280,7 @@ impl VoiceUi {
         self.error = None;
         self.mic_test = false;
         self.source_picker_open = false;
+        self.screen_fullscreen = false;
     }
 
     /// Forget the local call and every cached snapshot, for a guild switch.

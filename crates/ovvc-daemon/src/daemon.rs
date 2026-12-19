@@ -597,6 +597,7 @@ fn video_options_from_config(video: &ovvc_config::VideoConfig) -> VideoOptions {
         camera_height: video.camera_height,
         camera_fps: video.camera_fps,
         hardware_accel: video.hardware_accel,
+        bitrate_kbps: video.bitrate_kbps,
         screen_width: video.screen_width,
         screen_height: video.screen_height,
         screen_fps: video.screen_fps,
@@ -813,6 +814,7 @@ fn video_service_config(
         encoder: {
             let mut encoder = FfmpegSettings {
                 crf: u32::from(options.screen_quality),
+                bitrate_kbps: options.bitrate_kbps,
                 keyframe_interval,
                 ..FfmpegSettings::default()
             };
@@ -844,6 +846,7 @@ fn video_options_affect_source(
                 || old.camera_height != new.camera_height
                 || old.camera_fps != new.camera_fps
                 || old.hardware_accel != new.hardware_accel
+                || old.bitrate_kbps != new.bitrate_kbps
                 || old.screen_quality != new.screen_quality
         }
         VideoSourceKind::Screen => {
@@ -852,6 +855,7 @@ fn video_options_affect_source(
                 || old.screen_fps != new.screen_fps
                 || old.screen_cursor != new.screen_cursor
                 || old.hardware_accel != new.hardware_accel
+                || old.bitrate_kbps != new.bitrate_kbps
                 || old.screen_quality != new.screen_quality
                 || old.screen_audio != new.screen_audio
         }
@@ -1810,6 +1814,7 @@ impl Daemon {
             noise_gate: input.noise_gate,
             agc: input.agc,
             echo_cancellation: input.echo_cancellation,
+            priority_speaker: input.priority_speaker,
             events: self.audio_events.clone(),
             generation,
         };
@@ -4784,6 +4789,14 @@ impl Daemon {
         }
     }
 
+    /// Silence the local microphone while the push-to-mute key is held.
+    async fn set_push_to_mute_held(&self, guild_id: GuildId, channel_id: ChannelId, held: bool) {
+        let audio = self.audio.lock().await;
+        if let Some(call) = audio.get(&(guild_id, channel_id)) {
+            let _ = call.handle.send(AudioCommand::PushToMuteHeld(held));
+        }
+    }
+
     /// Set the master output volume (0-200%) on a running call.
     async fn set_output_volume(&self, guild_id: GuildId, channel_id: ChannelId, percent: u16) {
         let audio = self.audio.lock().await;
@@ -4853,6 +4866,7 @@ impl Daemon {
             noise_gate: settings.noise_gate,
             agc: settings.agc,
             echo_cancellation: settings.echo_cancellation,
+            priority_speaker: settings.priority_speaker,
         };
         let audio = self.audio.lock().await;
         for call in audio.values() {
@@ -6611,6 +6625,17 @@ impl Daemon {
                     return Err(IpcError::invalid("not a voice channel"));
                 }
                 self.set_push_to_talk_held(guild_id, channel_id, held).await;
+                Ok(Reply::Unit)
+            }
+            Op::SetPushToMuteHeld {
+                guild_id,
+                channel_id,
+                held,
+            } => {
+                if !self.is_voice_channel(guild_id, channel_id)? {
+                    return Err(IpcError::invalid("not a voice channel"));
+                }
+                self.set_push_to_mute_held(guild_id, channel_id, held).await;
                 Ok(Reply::Unit)
             }
             Op::SetOutputVolume {
@@ -8752,6 +8777,7 @@ mod tests {
             camera_height: 480,
             camera_fps: 30,
             hardware_accel: true,
+            bitrate_kbps: 0,
             screen_audio: false,
             screen_width: 1280,
             screen_height: 720,
@@ -8774,6 +8800,7 @@ mod tests {
             camera_height: 720,
             camera_fps: 60,
             hardware_accel: false,
+            bitrate_kbps: 1500,
             screen_audio: true,
             screen_width: 960,
             screen_height: 540,
@@ -8905,6 +8932,7 @@ mod tests {
             camera_height: 720,
             camera_fps: 24,
             hardware_accel: false,
+            bitrate_kbps: 2500,
             screen_audio: true,
             screen_width: 1600,
             screen_height: 900,
@@ -8930,6 +8958,7 @@ mod tests {
         assert_eq!(screen.camera.height, 720);
         assert_eq!(screen.camera.frame_rate, 24);
         assert_eq!(screen.encoder.crf, 31);
+        assert_eq!(screen.encoder.bitrate_kbps, 2500);
         assert_eq!(screen.encoder.codec, "libvpx-vp9");
         assert!(screen.encoder.extra_args.is_empty());
         assert_eq!(screen.keyframe_interval, 25);

@@ -52,6 +52,17 @@ version may change a wire format and refuse an older peer at the boundary.
   call.
 * **Persisted video options.** Camera, screen, encoder and share-audio choices
   now live in `video-options.json`, seeded from `[video]` on first start.
+* **Push-to-mute.** F9 silences the microphone while held. It is local device
+  state, never the published mute flag, and releasing it restores the active
+  input mode. The key can be switched off in voice settings.
+* **Bitrate ceiling.** A video cap of auto, 1, 2 or 4 Mbps passes `-b:v`,
+  `-maxrate` and a two-second `-bufsize` to the encoder; auto keeps the
+  constant-quality path.
+* **Priority speaker.** While the local detector hears voice, remote playback
+  is ducked to 35% with a short release, so the local talker is easier to hear.
+* **Fullscreen share.** A shared screen opens over the whole window, with an
+  exit control and Escape. The viewer picks the local share first, then any
+  member currently sharing.
 
 ### Changed
 
