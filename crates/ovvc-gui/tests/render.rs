@@ -2650,6 +2650,26 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ),
         ("settings-voice-video", voice_settings_state()),
         (
+            "settings-privacy",
+            settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        ),
+        (
+            "settings-notifications",
+            settings_state(SettingsTab::Notifications, DetailLevel::Simple),
+        ),
+        (
+            "settings-accessibility",
+            settings_state(SettingsTab::Accessibility, DetailLevel::Simple),
+        ),
+        (
+            "settings-keybinds",
+            settings_state(SettingsTab::Keybinds, DetailLevel::Simple),
+        ),
+        (
+            "settings-advanced",
+            settings_state(SettingsTab::Advanced, DetailLevel::Simple),
+        ),
+        (
             "settings-network",
             settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
@@ -3437,7 +3457,7 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             .rect()
     };
     let first = left(&two, "allow non-friend dms");
-    let last = left(&two, "blocked users");
+    let last = left(&two, "add from this commune");
     assert!(
         last.left() > first.left() + 60.0,
         "1180x760 must show two columns: first {first:?}, last {last:?}"
@@ -3455,8 +3475,8 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     );
     three.run();
     let first = left(&three, "allow non-friend dms");
-    let middle = left(&three, "friend requests");
-    let last = left(&three, "blocked users");
+    let middle = left(&three, "streamer mode");
+    let last = left(&three, "add from this commune");
     assert!(
         first.left() < middle.left() && middle.left() < last.left(),
         "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"

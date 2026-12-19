@@ -4183,7 +4183,7 @@ fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &th
         );
     }
     ui.label(
-        RichText::new(format!("{:.0}%", level * 100.0))
+        RichText::new(format!("{:.0}% · input meter", level * 100.0))
             .size(m::TYPE_MICRO)
             .color(t.muted),
     );
@@ -7162,9 +7162,10 @@ fn settings_groups(tab: SettingsTab) -> Vec<SettingsGroup> {
             group(2, profile_presence_group),
         ],
         SettingsTab::Privacy => vec![
-            group(2, privacy_messages_group),
-            group(2, privacy_reach_group),
-            group(2, privacy_data_group),
+            group(5, privacy_messages_group),
+            group(4, privacy_data_group),
+            group(4, privacy_reach_group),
+            group(9, privacy_friends_group),
         ],
         SettingsTab::Notifications => vec![
             group(3, notifications_rows),
@@ -7374,6 +7375,7 @@ fn privacy_messages_group(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
+    section_header(ui, "direct messages", t);
     settings_label(ui, "allow non-friend dms", Some("simple"), t);
     let on = state.social.allow_non_friend_dms;
     if option_button(
@@ -7406,6 +7408,19 @@ fn privacy_messages_group(
         "not shown yet; read state is not reported",
         t,
     );
+
+    let blocked = state
+        .friends
+        .iter()
+        .filter(|entry| entry.state == FriendState::Blocked)
+        .count();
+    settings_label(ui, "blocked users", Some("simple"), t);
+    settings_value(
+        ui,
+        &format!("{blocked} blocked; manage them in the friends list"),
+        t,
+    );
+    row_divider(ui, t);
 }
 
 fn privacy_reach_group(
@@ -7414,6 +7429,7 @@ fn privacy_reach_group(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
+    section_header(ui, "requests and presence", t);
     settings_label(ui, "friend requests", Some("simple"), t);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -7467,14 +7483,14 @@ fn privacy_reach_group(
     row_divider(ui, t);
 }
 
-/// The friend list, its request actions, and adding someone from the selected
-/// commune. Every control is daemon-backed; a row that cannot act says why.
+/// Local data controls: streamer mode and the not-yet-available export/delete.
 fn privacy_data_group(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
+    section_header(ui, "your data", t);
     settings_label(ui, "streamer mode", Some("simple"), t);
     let streamer = state.streamer_mode;
     if option_button(
@@ -7499,20 +7515,24 @@ fn privacy_data_group(
     );
     row_divider(ui, t);
 
-    let blocked = state
-        .friends
-        .iter()
-        .filter(|entry| entry.state == FriendState::Blocked)
-        .count();
-    settings_label(ui, "blocked users", Some("simple"), t);
-    settings_value(
+    planned_row(
         ui,
-        &format!("{blocked} blocked; manage them in the list below"),
+        "export or delete local data",
+        "export and whole-device delete are not available yet; a single commune can be deleted from its Overview",
         t,
     );
-    row_divider(ui, t);
+}
 
-    settings_label(ui, "friends", Some("simple"), t);
+/// The friend list, its request actions, and adding someone from the selected
+/// commune. Every control is daemon-backed; a row that cannot act says why.
+fn privacy_friends_group(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    section_header(ui, "friends", t);
+    ui.add_space(4.0);
     if state.friends.is_empty() {
         ui.label(
             RichText::new("no friends yet. requests and accepted friendships appear here.")
@@ -7687,13 +7707,6 @@ fn privacy_data_group(
         }
     }
     row_divider(ui, t);
-
-    planned_row(
-        ui,
-        "export or delete local data",
-        "export and whole-device delete are not available yet; a single commune can be deleted from its Overview",
-        t,
-    );
 }
 
 /// Destructive commune lifecycle controls. "Delete" is local-only and hidden
@@ -8107,6 +8120,15 @@ fn voice_audio_group(
     );
     row_divider(ui, t);
 
+    settings_label(ui, "per-user volume", Some("simple"), t);
+    settings_value(ui, "right-click a member in the call", t);
+    ui.label(
+        RichText::new("sets one member's gain without changing the rest")
+            .size(m::TYPE_MICRO)
+            .color(t.muted),
+    );
+    row_divider(ui, t);
+
     settings_label(ui, "input mode", Some("simple"), t);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -8145,7 +8167,7 @@ fn voice_audio_group(
             actions.push(Action::SetVoiceInput(settings));
         }
         ui.label(
-            RichText::new(format!("{current}%"))
+            RichText::new(format!("{:.0} dB", -20.0 - 0.4 * f32::from(current)))
                 .size(m::TYPE_SMALL)
                 .color(t.text),
         );
@@ -8493,7 +8515,7 @@ fn voice_processing_group(
         t,
     );
 
-    section_header(ui, "video processing", t);
+    section_header(ui, "encoding", t);
     planned_row(
         ui,
         "camera resolution",
@@ -8508,12 +8530,6 @@ fn voice_processing_group(
     );
     planned_row(
         ui,
-        "streamer mode",
-        "hiding personal details while sharing is planned",
-        t,
-    );
-    planned_row(
-        ui,
         "hardware acceleration",
         "choosing the encoder is planned",
         t,
@@ -8522,6 +8538,14 @@ fn voice_processing_group(
         ui,
         "codec and bitrate",
         "the encoder is fixed in this build",
+        t,
+    );
+
+    section_header(ui, "levels", t);
+    planned_row(
+        ui,
+        "priority speaker",
+        "lowering everyone else while you speak is planned",
         t,
     );
 }
