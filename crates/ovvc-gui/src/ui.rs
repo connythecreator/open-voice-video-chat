@@ -7908,11 +7908,22 @@ fn voice_audio_group(
 
     settings_label(ui, "output volume", Some("simple"), t);
     ui.horizontal(|ui| {
-        let mut volume = state.voice.output_volume_percent.min(200);
-        let response = ui.add(egui::Slider::new(&mut volume, 0..=200).suffix("%"));
-        if response.changed() {
-            state.voice.output_volume_percent = volume;
-            actions.push(Action::SetOutputVolume(volume));
+        let current = state.voice.output_volume_percent.min(200);
+        if option_button(ui, "[ - ]", "decrease output volume", false, t).clicked() && current > 0 {
+            let next = current.saturating_sub(10);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
+        }
+        ui.label(
+            RichText::new(format!("{current}%"))
+                .size(m::TYPE_SMALL)
+                .color(t.text),
+        );
+        if option_button(ui, "[ + ]", "increase output volume", false, t).clicked() && current < 200
+        {
+            let next = (current + 10).min(200);
+            state.voice.output_volume_percent = next;
+            actions.push(Action::SetOutputVolume(next));
         }
     });
     ui.label(
