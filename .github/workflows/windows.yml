@@ -1,0 +1,60 @@
+name: Windows
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows MSVC check and named-pipe tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ovvc
+    steps:
+      - name: Check out ovvc
+        uses: actions/checkout@v4
+        with:
+          path: ovvc
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ovvc
+
+      # WASAPI, Media Foundation, the GDI screen capture, the named-pipe IPC
+      # and the GUI all have to build with the MSVC toolchain.
+      - name: Check the workspace
+        run: cargo check --workspace --all-targets --locked
+
+      # The Windows runtime tests that need no desktop, camera or audio device:
+      # a real daemon over a real named pipe, and the CLI attach path over the
+      # same transport.
+      - name: Named-pipe daemon e2e
+        run: cargo test -p ovvc-daemon --test windows_pipe_e2e --locked -- --test-threads=1
+
+      - name: CLI named-pipe smoke
+        run: cargo test -p ovvc-cli --test windows_smoke --locked -- --test-threads=1
