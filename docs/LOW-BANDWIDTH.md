@@ -4,19 +4,16 @@ Low-bandwidth mode is an opt-in profile that cuts the bytes ovvc puts on the
 wire. It is off by default, and a default configuration keeps the same event
 signatures, media policy and payload bytes as before.
 
-**Correction: low-bandwidth keeps the same cryptography.** Every event stays
-hybrid Ed25519 + ML-DSA-65. The signature downgrade described below is
-**withdrawn in the next change**. This tree still contains the
-`signatures = "ed25519"` field, but it is no longer a supported low-bandwidth
-option and must not be selected; the Ed25519 column in the measured table is a
-recorded experiment, not a shipping choice.
+Low-bandwidth keeps the same cryptography as the default profile: every event
+stays hybrid Ed25519 + ML-DSA-65. The `signatures = "ed25519"` field exists in
+the configuration schema but is not a supported low-bandwidth option and must
+not be selected; the Ed25519 column in the measured table below is a recorded
+experiment, not a shipping choice.
 
 ```toml
 [low_bandwidth]
 enabled = true
-# Hybrid (Ed25519 + ML-DSA-65) is the only supported signing policy. The
-# `signatures = "ed25519"` downgrade still exists in this tree but is
-# withdrawn in the next change; do not set it.
+# Hybrid (Ed25519 + ML-DSA-65) is the only supported signing policy.
 signatures = "hybrid"
 # At most one typing/presence/read-marker send per this many milliseconds.
 coalesce_ms = 1000
@@ -48,7 +45,7 @@ Run it with:
 cargo test -p ovvc-net --lib wire_budget -- --nocapture
 ```
 
-| Component | Default (hybrid) | Low bandwidth, hybrid | Low bandwidth, Ed25519 (withdrawn) |
+| Component | Default (hybrid) | Low bandwidth, hybrid | Low bandwidth, Ed25519 (unsupported) |
 | --- | ---: | ---: | ---: |
 | 200 messages | 1,094,434 | 730,070 | 15,012 |
 | 1 min call metadata | 10,122 | 10,122 | 10,122 |
@@ -67,17 +64,16 @@ because the signature bytes are already high-entropy. That is why the signature
 shape looks like the largest lever; low-bandwidth deliberately does **not** pull
 it, because dropping ML-DSA-65 would cost post-quantum authenticity.
 
-## The signature policy (downgrade withdrawn)
+## The signature policy
 
 - **Hybrid is the only supported policy.** Every new event is
   `ed25519 | ml-dsa-65 | ml-dsa-65-verifying-key` = 5,336 bytes, under both the
   default profile and low-bandwidth mode.
-- **`signatures = "ed25519"` is withdrawn in the next change.** The field and
-  the 64-byte legacy write path still exist in this tree, and the measured table
-  above records what the experiment produced, but it is no longer advertised or
-  supported as a low-bandwidth option. Do not set it. It wrote the 64-byte
-  legacy shape with no post-quantum authenticity claim, and the next change
-  removes it.
+- **`signatures = "ed25519"` is not supported.** The field and the 64-byte
+  legacy write path still decode, and the measured table above records what the
+  experiment produced, but it is not advertised or accepted as a low-bandwidth
+  option. It wrote the 64-byte legacy shape with no post-quantum authenticity
+  claim.
 - **The capability report says which shape is live.** `Op::Capabilities`
   reports `signatures: hybrid-v1` for a supported configuration, and the profile
   adds a `low-bandwidth` feature line.
@@ -101,8 +97,7 @@ no safe place to pin the key today:
 
 If that pinning lands, the theoretical saving is 1,955 bytes per event
 (≈391 KB over this 200-message workload) without giving up the classical
-signature. Until then, hybrid is the only supported option; the explicit
-Ed25519 downgrade is withdrawn in the next change.
+signature. Until then, hybrid is the only supported option.
 
 ## Transport compression
 
@@ -164,9 +159,7 @@ The profile reuses the existing `ovvc_media::BandwidthProfile` table and
 ## Trade-offs you accept
 
 1. **No post-quantum authenticity trade-off.** Low-bandwidth keeps the hybrid
-   signature. The `signatures = "ed25519"` downgrade that would have traded
-   post-quantum authenticity for bytes is withdrawn in the next change and is
-   not a supported option.
+   signature. The `signatures = "ed25519"` value is not a supported option.
 2. **Audio quality drops to narrowband** (6 kbps Opus) and video/screen sharing
    is unavailable for calls under this profile.
 3. **Ephemeral latency**: typing and presence can lag by up to `coalesce_ms`.

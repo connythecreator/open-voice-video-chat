@@ -6,7 +6,7 @@ systemd user unit and a freedesktop desktop entry. No distribution package
 format is produced in this tree.
 
 The workspace version is `0.5.0-alpha.1`. Do not bump it to `1.0.0` until the
-release gate passes; see `ovvc-local/notes/V1.0-RELEASE-GATE.local.md`.
+release gate in [RELEASE-0.5.md](RELEASE-0.5.md) passes.
 
 ## Binaries
 
@@ -160,12 +160,12 @@ The release directory contains the binaries, `LICENSE`, `README.md` and any
 release notes. Build it, then sign it:
 
 ```sh
-mkdir -p dist/release/0.1.0
-cp dist/musl/x86_64-unknown-linux-musl/* dist/release/0.1.0/
-cp target/release/ovvc-gui dist/release/0.1.0/
-cp README.md LICENSE-* dist/release/0.1.0/
+mkdir -p dist/release/0.5.0-alpha.1
+cp dist/musl/x86_64-unknown-linux-musl/* dist/release/0.5.0-alpha.1/
+cp target/release/ovvc-gui dist/release/0.5.0-alpha.1/
+cp README.md LICENSE dist/release/0.5.0-alpha.1/
 
-scripts/sign-release.sh dist/release/0.1.0
+scripts/sign-release.sh dist/release/0.5.0-alpha.1
 ```
 
 The script writes `SHA256SUMS` in the release directory and a detached
@@ -174,14 +174,14 @@ available:
 
 ```sh
 # GPG, default secret key
-OVVC_SIGN_BACKEND=gpg scripts/sign-release.sh dist/release/0.1.0
+OVVC_SIGN_BACKEND=gpg scripts/sign-release.sh dist/release/0.5.0-alpha.1
 
 # GPG, a named key
-OVVC_SIGN_BACKEND=gpg OVVC_GPG_KEY=<KEYID> scripts/sign-release.sh dist/release/0.1.0
+OVVC_SIGN_BACKEND=gpg OVVC_GPG_KEY=<KEYID> scripts/sign-release.sh dist/release/0.5.0-alpha.1
 
 # minisign
 MINISIGN_SECRET_KEY=/path/to/ovvc-release.key \
-  OVVC_SIGN_BACKEND=minisign scripts/sign-release.sh dist/release/0.1.0
+  OVVC_SIGN_BACKEND=minisign scripts/sign-release.sh dist/release/0.5.0-alpha.1
 ```
 
 If no key exists, the script still writes `SHA256SUMS`, prints the exact
@@ -218,5 +218,5 @@ key stays offline.
 * Distribution packages (`.deb`, `.rpm`, Flatpak, AppImage, Nix).
 * Windows MSI and Windows runtime packaging.
 * Automatic updates.
-* A `1.0.0` version bump or tag; the workspace stays at `0.1.0` until the
-  release gate is met.
+* A `1.0.0` version bump or tag; the workspace stays at `0.5.0-alpha.1` until
+  the release gate is met.

@@ -9,8 +9,11 @@ release should feel like, not every internal counter.
 cargo build --release -p ovvc-gui -p ovvc-cli -p ovvc-tui
 ```
 
-Camera and screen video need the daemon built with `v4l2`; the GUI spawns that
-binary from the same target directory:
+Camera and screen video work in the default build, which compiles the V4L2
+camera (`v4l2`) through the daemon's `native-media` feature. A build made with
+`--no-default-features --features all` leaves the camera out, so it needs
+`--features v4l2` for a video test. The GUI spawns the daemon binary from the
+same target directory:
 
 ```text
 cargo build --release -p ovvc-daemon --features v4l2

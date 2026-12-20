@@ -10,7 +10,7 @@ egui. The equivalent interface is AccessKit, which egui publishes over AT-SPI.
 `--real` is the accepted GUI proof. It runs on the user's actual display
 (`DISPLAY=:0`), launches a real daemon, seeds a dedicated data directory, and
 opens a maximised window that a human can see. Screenshots, geometry and a JSON
-summary are written under `/tmp/opencode/ui-e2e-real/` by default.
+summary are written under `/tmp/ovvc-ui-e2e-real/` by default.
 
 `--isolated` runs Xvfb with a private D-Bus session and `--no-spawn-daemon`.
 It is **CI-only** and must not be claimed as the user's real-screen proof.

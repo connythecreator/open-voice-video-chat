@@ -73,13 +73,11 @@ version may change a wire format and refuse an older peer at the boundary.
 * **Type scale, contrast and spacing.** Body and description text now never
   falls below 12 px, setting labels are 14 px, section headers are 12 px bold
   accent, descriptions use the muted colour instead of the faint one, and the
-  settings gutter and label-to-description gaps sit on the 8 px grid. The
-  OpenPencil source, `ovvc-design/UI-RULES.md` and the GUI read the same rules.
-* **Dependency and repository hygiene.** The public repository now runs the
-  branch, review and security automation described in
-  [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
-  pull-request titles, CodeQL, dependency review, a RustSec audit, OpenSSF
-  Scorecard, Dependabot and issue forms. `postcard` no longer enables its
+  settings gutter and label-to-description gaps sit on the 8 px grid.
+* **Dependency and repository hygiene.** The repository runs protected `main`,
+  semantic pull-request titles, CodeQL, dependency review, a RustSec audit,
+  OpenSSF Scorecard, Dependabot and issue forms. `postcard` no longer enables
+  its
   `heapless` backend, the IRC gateway loads TLS material through
   `rustls-pki-types`, and the upstream advisories accepted for this line are
   recorded in `.cargo/audit.toml`.
@@ -138,14 +136,14 @@ unproven paths below still apply.
   graphics stack. Frontends still start the daemon as a separate process, so
   the store keeps one writer and the sandbox boundary is unchanged.
 
-* **Host firewall awareness** (`95154ee`, merged `159e1b0`). `ovvc firewall
+* **Host firewall awareness**. `ovvc firewall
   check [--port N] [--json]` inspects ufw, firewalld, nftables and iptables
   read-only, prints the exact allow command, and exits `1` only for `Blocked`.
   `ovvc doctor` carries the same summary line, and the daemon logs one warning
   at startup when a concrete listen port looks `Blocked` or `Unknown`. The
   program never opens a firewall, never asks for root and never changes a rule.
   See `docs/FIREWALLS.md`.
-* **Erasure-coding library** (`be3e2f9`, merged `5e56fc4`). The new
+* **Erasure-coding library**. The new
   `ovvc-erasure` crate implements Reed-Solomon k-of-n shard coding, a
   deterministic per-batch mask over the input (so a shard from another batch
   has different bytes and is refused), BLAKE3 per-shard hashes bound to the
@@ -153,12 +151,11 @@ unproven paths below still apply.
   and deterministic output. It is a standalone library: it does **not** assign
   shards, sign the manifest, store shards or touch the network, and it is
   **not wired into the store**. No erasure-coded storage ships.
-* **Five fuzz targets** (`2e148b3`, merged `021a09a`). `event`, `invite`,
+* **Five fuzz targets**. `event`, `invite`,
   `irc_line`, `courier_fragment` and `frame` each have a checked-in seed corpus
   under `fuzz/corpus/`, with `fuzz/.gitignore` un-ignoring that corpus. The
-  smoke was not run in this window.
-* **Roles UI, moderation writes and threads** (`00ffef9`, `9073dee`,
-  `7a37a4b`, `093171a` and earlier merges). The GUI has a roles tab, member
+  smoke has not been run on this release line.
+* **Roles UI, moderation writes and threads.** The GUI has a roles tab, member
   role chips, an override editor and a role/moderation audit view wired to
   `Op::RoleWrite`. `Op::Moderation` enforces kick, ban, timeout and purge; a
   ban has **no lift action** (a timed ban expires, an indefinite ban stays until
@@ -170,20 +167,19 @@ unproven paths below still apply.
   the bracket-prompt mark as its icon, and the desktop entry names `ovvc`. All
   of it is generated from the design SVGs by `scripts/gen-brand-icons.sh`;
   `packaging/icons` holds the PNG set, SVG sources and a Windows ICO.
-* **Low-bandwidth profile** (`3cc773f`, merged `962a15a`). An opt-in
+* **Low-bandwidth profile**. An opt-in
   `[low_bandwidth]` configuration profile and `ovvc --low-bandwidth` flag
   coalesce typing/presence/read markers to one send per second,
   DEFLATE-compress `Sync` response frames above 512 bytes and cap calls at
   `voice-low` with video and screen sharing disabled. It **keeps the same hybrid
   cryptography** as the default profile: every event stays Ed25519 + ML-DSA-65.
-  The `signatures = "ed25519"` downgrade written earlier in this line is
-  **withdrawn in the next change** and must not be used; the measured table in
-  `docs/LOW-BANDWIDTH.md` keeps the Ed25519 column only as a record of that
-  experiment. Default configuration is unchanged. The guild protocol moves to
-  `/ovvc/5` (an `/ovvc/4` peer is refused) for the compressed response variant,
-  and IPC moves to 11.7/34 for `Op::SetLowBandwidth`.
-* **Membership admission is enforced and the supporting surface is in the tree.**
-  `343e123` moves the guild protocol to `/ovvc/3`: `validate_import` refuses a
+  The `signatures = "ed25519"` downgrade is not supported and must not be used;
+  the measured table in `docs/LOW-BANDWIDTH.md` keeps the Ed25519 column only
+  as a record of that experiment. Default configuration is unchanged. The guild
+  protocol moves to `/ovvc/5` (an `/ovvc/4` peer is refused) for the compressed
+  response variant, and IPC moves to 11.7/34 for `Op::SetLowBandwidth`.
+* **Membership admission is enforced and the supporting surface is in the
+  tree.** The guild protocol moves to `/ovvc/3`: `validate_import` refuses a
   non-membership event from an author who was not on the roster at the event's
   `(lamport, event_id)` position, `Hello` may carry a signed admission proof,
   and `Sync`/`Deliver`/`Control`/`Blob`/`Media` are gated. A single-use invite
@@ -192,22 +188,20 @@ unproven paths below still apply.
   legacy mode with a one-time warning until the founder adopts a roster. The
   warning names `ovvc guild adopt-roster <guild>`; that CLI subcommand is not in
   this tree, so `Store::adopt_roster` is the callable path. IPC moves to
-  11.1/28 for `DaemonEvent::Resync { skipped }` (`91a5575`), so a frontend that
+  11.1/28 for `DaemonEvent::Resync { skipped }`, so a frontend that
   lags reloads history instead of losing events silently. `ovvc-plugin` adds
   signed manifests, a policy floor, a minimal-root bubblewrap sandbox and a host
-  runtime (`b4dca30`, `5ea05a6`), wired into the daemon (`93b4c2b`) for a
-  slash-command hook and a notification rule under local `[plugins]` config,
-  and
-  `ovvc-irc` terminates TLS for a non-loopback listener (`b9baa0f`). The
-  store/sharding data-loss fixes (`39524e2`, merged `dfaa3af`) keep a rebuilt
-  guild shard and migrated blobs readable. The workspace suite is green again
-  (`83baf79`, `194cea8`): 1460 passed, 0 failed, 0 ignored, exit 0,
-  single-threaded with `OVVC_NET_ALLOW_LOCAL=1`; parallel or overlapping runs
-  can flake on the star/voice media tests, so the suite is gated
-  single-threaded. The first `ovvc-sdk` slice landed (`ba7962f`, merged
-  `0f0b734`): attach/connect, history both directions, writes, a resync-aware
-  subscription, streaming blobs and a capability handshake, plus the
-  `set_typing`, `get_event`, `control_leave` and `start_dm_call` facade gaps.
+  runtime, wired into the daemon for a slash-command hook and a notification
+  rule under local `[plugins]` config, and `ovvc-irc` terminates TLS for a
+  non-loopback listener. The store/sharding data-loss fixes keep a rebuilt
+  guild shard and migrated blobs readable. The workspace suite is green:
+  1460 passed, 0 failed, 0 ignored, exit 0, single-threaded with
+  `OVVC_NET_ALLOW_LOCAL=1`; parallel or overlapping runs can flake on the
+  star/voice media tests, so the suite is gated single-threaded. The first
+  `ovvc-sdk` slice landed: attach/connect, history both directions, writes, a
+  resync-aware subscription, streaming blobs and a capability handshake, plus
+  the `set_typing`, `get_event`, `control_leave` and `start_dm_call` facade
+  gaps.
   It is a skeleton: forward paging, true chunked blobs, read cursors,
   permissions, plugins and the HTTP/SSE bridge are not implemented.
 
@@ -264,54 +258,49 @@ unproven paths below still apply.
   profiles, environment variables and flags.
 * Shared themes and a `theme.toml` palette.
 * The optional `ovvc-server` libp2p relay.
-* Per-guild redb index sharding (`d7d7d41`, merged `3a8fc2e`): `index.redb` is
+* Per-guild redb index sharding: `index.redb` is
   a meta shard, each commune's tables live in `shards/<guild_hex>.redb`, and
   attachment bytes live in 16 `blobs/<nn>.redb` buckets. The global
   `EVENTS_BY_ID` directory stores a 48-byte `EventRef` (guild id plus log
   location). The event logs stay canonical, and the guild and meta redb files
   are indexes over them; the blob shards are primary storage.
-* An opt-in IRCv3 gateway, `ovvc-irc` (`1c01c32`, merged `e62dcab`), a frontend
-  over `ovvc-remote` that never writes a new event kind. It terminates TLS
-  (`b9baa0f`, merged `2c7ad78`) and requires TLS plus SASL for a non-loopback
+* An opt-in IRCv3 gateway, `ovvc-irc`, a frontend
+  over `ovvc-remote` that never writes a new event kind. It terminates TLS and requires TLS plus SASL for a non-loopback
   bind; the typing indicator is not implemented.
-* The membership roster foundation (`39524e2`, merged `dfaa3af`):
+* The membership roster foundation:
   `MEMBER_HISTORY`, `author_was_member_at(guild, author, (lamport, event_id))`
   and a founder-signed `RosterAdopted` marker (reserved tag 20 `Unknown`). It
-  recorded the admitted set; admission enforcement followed in `343e123`.
-* Ember, Ash, Void and Moss terminal themes (`7496b6a`, merged `30353f2`) and
-  persisted text scale, increased contrast and density preferences (`ac3daa3`,
-  merged `5224839`).
-* AccessKit over AT-SPI plus button roles and names for custom-painted controls
-  (`0e0daa6`, `66238d5`), and density, focus rings and narrow reflow across the
-  dense rows (`77d748b`, merged `8b7aa2b`) with the settings tab/hint overlap
-  fixed at narrow widths (`ce527de`, merged `f1fb6fc`).
-* GUI motion with a reduced-motion path and persisted animation levels
-  (`a9d31e1`, `5d76ffd`).
+  recorded the admitted set; admission enforcement followed in.
+* Ember, Ash, Void and Moss terminal themes and
+  persisted text scale, increased contrast and density preferences.
+* AccessKit over AT-SPI plus button roles and names for custom-painted controls, and density, focus rings and narrow reflow across the
+  dense rows with the settings tab/hint overlap
+  fixed at narrow widths.
+* GUI motion with a reduced-motion path and persisted animation levels.
 * Fuzz targets for announcements, invites, events, media packets, audio
   decode, the audio loopback and the GUI, plus the five release-gate targets
   (`event`, `invite`, `irc_line`, `courier_fragment`, `frame`) with checked-in
-  seed corpora (`2e148b3`, merged `021a09a`). The fuzz smoke has not been run in
-  this window.
+  seed corpora. The fuzz smoke has not been run on this release line.
 * Documentation for the architecture, the protocol, the media plane and the
   public roadmap.
 
-* **Roles and permissions are enforced.** Stage 1-2 (`e330f8d`, merged
-  `3a8954c`) added `RoleId`, the permission bits, `Role`/`RoleOverride`, the
-  derived `@everyone` id, six guild-shard tables and a positional
-  `ROLE_HISTORY`, at tags 33-44 (tags 20 and 32 are already taken by
-  `RosterAdopted` and `MemberJoinedV2`). Stage 3 (`c8b085b`, merged `3f863fb`)
-  adds one shared `authorize()` gate used by `validate_import` **and**
+* **Roles and permissions are enforced.** The role foundation adds `RoleId`,
+  the permission bits, `Role`/`RoleOverride`, the derived `@everyone` id, six
+  guild-shard tables and a positional `ROLE_HISTORY`, at tags 33-44 (tags 20
+  and 32 are already taken by `RosterAdopted` and `MemberJoinedV2`). The
+  enforcement layer adds one shared `authorize()` gate used by
+  `validate_import` **and**
   `append_new_event`, closing the local write path's bypass, plus `Control`
   voice and `Media` gates. `@everyone` keeps the previous behaviour for a guild
   with no role events, the founder floor and administrator bypass are honoured,
   and a role cannot grant a bit its actor lacks. `VIEW_CHANNEL` stays
   presentation-only in v1 by decision, so it does not gate `Sync`/`Deliver`.
-* **`ovvc guild adopt-roster`** (`839359c`, merged `21b1b93`) freezes a legacy
+* **`ovvc guild adopt-roster`** freezes a legacy
   guild's roster as its founder, flipping the capability line from
   `membership-auth: legacy` to `roster-v3` and enforcing admission from then on.
   IPC is 11.3 with flat counter 30.
 
-* **SDK read surface** (`9bac915`, merged `612b929`): the SDK can page
+* **SDK read surface**: the SDK can page
   history forward as well as backward, read the local author's read watermark
   and mark it, and ask for the local author's effective permission bits in a
   channel. Four additive IPC ops behind capability names; `ReadCursor` answers
@@ -320,7 +309,7 @@ unproven paths below still apply.
 
 ### Changed
 
-* **The GUI is decluttered** (`5004a92`, merged `ec25e39`). No detail level
+* **The GUI is decluttered**. No detail level
   shows E2EE, key epoch, trust, peer ids, listen sockets, transport acronyms or
   RTT/loss/relay counters. A chat or DM shows connected/reconnecting/offline and
   a plain peer count; a call says only "audio is flowing" or "audio is not
@@ -348,12 +337,12 @@ unproven paths below still apply.
   while the adaptive profile stays under the ceiling.
 * The flat star replaced the earlier tree-shaped forwarding topology, so the
   leaf-to-hub key rule can key it directly.
-* Address policy is source-aware (`324fc59`, merged `31e47d5`): configured
+* Address policy is source-aware: configured
   `dial`/relay targets stay trusted, RFC1918 and IPv6 ULA peers are allowed,
   untrusted DNS names are refused, and own-host targets are denied from
   untrusted sources unless `OVVC_NET_ALLOW_LOCAL` is set. Link-local is still
   filtered by the multiaddr usability check.
-* The daemon hardens its boundaries (`04640c9`, merged `4ca9c71`): control
+* The daemon hardens its boundaries: control
   frames on an unknown session are rejected before the hub, idle sessions
   expire, the hub caps at `MAX_SESSIONS = 4096`, history is clamped to
   `MAX_PAGE = 500`, remote calls time out at 30 s (120 s for blobs), each IPC
@@ -377,26 +366,26 @@ unproven paths below still apply.
   camera backend". Build hosts without libclang can use
   `--no-default-features --features all`; screen capture is unaffected.
 
-* Version 1 invites could forge the founder pin (`f3b41e9`, merged `4bc46be`):
+* Version 1 invites could forge the founder pin:
   `verify` exempted version 1 from `host == founder` and the v1 signature
   covered no founder, so a re-encoded body could pin an attacker. Every
   version now requires `host == founder`, and `decode` normalises a canonical
   v1 body to `founder = host`.
-* The two sharding data-loss bugs are closed (`39524e2`, merged `dfaa3af`). A
-  deleted `shards/<guild_hex>.redb` is rebuilt from its log: the proof run
+* The two sharding data-loss bugs are closed. A
+  deleted `shards/<guild_hex>.redb` is rebuilt from its log: a verification run
   restored 4006 events, 2 members and 2 channels in 408 ms. A legacy
   `index.redb` migration copies `BLOBS` into the blob shards, so an attachment
   stored before the upgrade is readable afterwards; `index.legacy.redb` is kept
   until an operator verifies the copy. The stale `META_SOURCE` claim on prune is
   fixed too.
-* Store recovery and admission hardened (`39524e2`): imported events must
+* Store recovery and admission hardened: imported events must
   extend the author's head or are refused with a recorded `PrevConflict`; a
   replayed event is a duplicate; `EventKind::Unknown` is capped at the 16 KiB
   message body; an author is capped at 200,000 events with the stable `author
   log budget exhausted` error; records carry CRC32C with torn-tail truncation
   and interior-corruption errors; and a durable recovery cursor resumes a
   reopen (2.0 ms versus 454-596 ms for a full 4006-event replay).
-* Net hardening (`cb917ff`, merged `7f3eca0`): `Blob` is charged to the request
+* Net hardening: `Blob` is charged to the request
   governor and read once per transfer through a 2-entry cache; an in-flight slot
   is released right after the store work and the drain skips a capped peer
   instead of blocking FIFO; `Media` requires a proven guild author and is
@@ -414,14 +403,13 @@ unproven paths below still apply.
   and the author-head link, and timestamp skew before indexing. Local writes
   still bypass `validate_import` (see Known limits).
 * Invite version 2 signs a `founder` pin and both mint and verify require
-  `host == founder` (`91c9938`, merged `cb6047a`), so a member cannot mint an
+  `host == founder`, so a member cannot mint an
   authoritative-looking code for a commune they do not own. Version 1 codes
   still decode with the signed host as the pin; a v1 code cannot carry a
   delegated admin because its signature does not cover `founder`.
 * Inbound `Sync`/`Deliver` is bounded by a per-peer token bucket (burst 32,
   refill 16/s) and at most 4 in-flight requests per peer and 16 globally, with
-  a 64-entry deferred queue (8 per peer) that drops a request at 30 s
-  (`91c9938`, merged `cb6047a`).
+  a 64-entry deferred queue (8 per peer) that drops a request at 30 s.
 * Control frames are signed, bounded, timestamped and nonce-tagged, with a
   replay guard and a rate limiter.
 * The local socket checks the peer's OS uid before accepting a frontend.
@@ -432,10 +420,9 @@ unproven paths below still apply.
 
 ### Known limits
 
-* **Test status.** The last full single-threaded run, at `5100419`, recorded
-  1650 passed / 0 failed / 0 ignored with `OVVC_NET_ALLOW_LOCAL=1`. Tests were
-  paused for this documentation batch, so the current tree is not claimed
-  green; re-run the full suite single-threaded before the gate.
+* **Test status.** The last full single-threaded run recorded 1650 passed /
+  0 failed / 0 ignored with `OVVC_NET_ALLOW_LOCAL=1`. Re-run the full suite
+  single-threaded before a release; a green run does not cover later commits.
 * Video and screen sharing use VP9 over the encrypted media path. Real-hardware
   capture is unverified, and the source picker is unbacked-ui.
 * Plugins are a library (`ovvc-plugin`): signed manifests, a policy floor, a
@@ -458,22 +445,23 @@ unproven paths below still apply.
   with a recorded `PrevConflict`), but local writes still go through
   `append_new_event`, which does not run `validate_import`; the local path still
   relies on the writer holding the identity rather than on the roster gate.
-* Roster admission is enforced (`343e123`) on imports and on every inbound
+* Roster admission is enforced on imports and on every inbound
   `Sync`/`Deliver`/`Control`/`Blob`/`Media` request, but a guild with no roster
   marker runs in legacy mode until `Store::adopt_roster` is called. The daemon's
   warning names `ovvc guild adopt-roster <guild>`, a CLI subcommand that is not
   in this tree. Sync imports also still commit per event, so a large join is
   slow.
 * Invite version 3 (`founder`, `invite_id`, `single_use`, `invitee`) is the
-  current shape (`INVITE_VERSION = 3`); v1 and v2 still decode, and a pre-v3
-  admission proof is refused. Single-use is enforced at import. The CLI does not
-  expose `--single-use` or `--for <author>` yet.
+  current shape; the pinned `INVITE_VERSION` is the release-aligned string
+  `1.0.0`, and legacy u8 codes 1-3 still decode. A pre-v3 admission proof is
+  refused. Single-use is enforced at import. The CLI does not expose
+  `--single-use` or `--for <author>` yet.
 * A lagging frontend is now told: the daemon writes `DaemonEvent::Resync
-  { skipped }` (IPC 11.1/28, `91a5575`) and `ovvc-remote` maps its own `Lagged`
+  { skipped }` (IPC 11.1/28) and `ovvc-remote` maps its own `Lagged`
   to `ClientEvent::Resync`, so GUI and TUI reload instead of losing events
-  silently (`245e550`).
+  silently.
 * The IRC gateway terminates TLS and fails closed on a non-loopback bind
-  without a certificate, a key and a token file (`b9baa0f`); a real
+  without a certificate, a key and a token file; a real
   non-loopback bind is not yet exercised. `+typing` is a NOTICE because
   `ovvc-remote` has no `set_typing`.
 * Media keys rotate per epoch, not per message; key confirmation is explicit.
@@ -481,7 +469,7 @@ unproven paths below still apply.
   to `#![cfg(windows)]`; the Windows runtime is not verified in this release
   line.
 * Linux is the supported platform.
-* Static musl is proven manually for the four headless binaries (`fd1d2db`);
+* Static musl is proven manually for the four headless binaries;
   the GUI is a dynamic musl companion and there is no CI musl job. Packaging
   files exist, but no packaged or signed release has been built or published.
 * A physical three-machine star, a distro first-run matrix and real-hardware

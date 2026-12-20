@@ -140,7 +140,7 @@ envelope.
   truncated to the last good record; an interior checksum failure is a hard
   `corrupt event log` error instead of a silent skip. A durable recovery cursor
   lets a reopen index only the missing suffix (2.0 ms versus 454-596 ms for a
-  full 4006-event replay in the proof run).
+  full 4006-event replay).
 * **Roster admission, enforced.** The store keeps `MEMBER_HISTORY` and answers
   `author_was_member_at(guild, author, (lamport, event_id))`, and a founder can
   write a `RosterAdopted` marker (reserved tag 20 `Unknown`). Once a guild has
@@ -173,12 +173,12 @@ envelope.
 
 The shard invariant is that the guild and meta shards are indexes over the
 canonical logs, so a lost guild or meta shard is rebuilt by rescanning that
-guild's events. The proof run deleted `shards/<guild_hex>.redb` and reopened in
+guild's events. A verification run deleted `shards/<guild_hex>.redb` and reopened in
 408 ms with 4006 events, 2 members and 2 channels restored. The blob shards are
 the exception and are **primary storage**: `BLOBS` holds the attachment bytes
 and cannot be rebuilt from the event logs. The pre-sharding `index.redb` is
 therefore migrated by copying its `BLOBS` into the blob shards before it is
-renamed to `index.legacy.redb`; the proof run copied one attachment and read it
+renamed to `index.legacy.redb`; a verification run copied one attachment and read it
 back after the upgrade. `index.legacy.redb` is kept until an operator verifies
 the copy. Remaining limits: `EVENTS_BY_ID` is still one global table in
 `index.redb`, the blob bucket count is fixed at 16, and the store has no erasure
@@ -229,7 +229,7 @@ and each connection runs at most 8 requests at once.
 Every inbound `Sync`, `Deliver`, `Control`, `Blob` and `Media` request also
 passes a membership gate. An author derived from the peer id must be on the
 guild roster, or the connection must have presented a valid `Hello` admission
-proof (`343e123`). A peer that is neither is refused on every one of those
+proof. A peer that is neither is refused on every one of those
 paths, so a known guild id alone no longer reads or writes the log. A guild
 with no roster marker is legacy and is let through after the one-time warning.
 
@@ -341,7 +341,7 @@ and no split of history across peers, `EVENTS_BY_ID` stays one global table, and
 the blob bucket count is fixed at 16. A standalone `ovvc-erasure` crate
 implements Reed-Solomon k-of-n shard coding and a Merkle shard manifest, but it
 is a library only and is not wired into the store. Roster admission is enforced
-on imports and on every inbound network request (`343e123`), but a local write
+on imports and on every inbound network request, but a local write
 through `append_new_event` still does not run `validate_import`, so the local
 path relies on the caller having the identity rather than on the roster gate. A
 guild that has not adopted a roster stays in legacy mode. Sync imports still
@@ -352,11 +352,11 @@ the event model, store and IPC, and the GUI exposes the roles and threads
 surfaces. Video is single-layer VP9 over the same media transports as voice, the
 GUI exposes camera and screen-share controls, and the TUI does not yet. Camera
 capture needs the `v4l2` feature, and real-hardware capture is unverified. The
-plugin sandbox and host runtime exist (`crates/ovvc-plugin`, `5ea05a6`): signed
+plugin sandbox and host runtime exist (`crates/ovvc-plugin`): signed
 manifests, a capability allowlist, a minimal-root bubblewrap profile with a
 tmpfs root, no network namespace and no access to the host home or data dir,
 plus a host that enforces a wall-clock budget and refuses an unenforced memory
-limit. The daemon loads configured plugins (`93b4c2b`) and exposes a
+limit. The daemon loads configured plugins and exposes a
 slash-command hook that can only request the invoking user's reaction, never
 post a message, plus a notification rule that can only suppress the local
 decision. Scheduled jobs and a UI for plugins are not wired, so the frontends
@@ -369,11 +369,11 @@ still readable. The live audio backend
 is PipeWire on Linux and is compiled only with the `pipewire` feature, while the
 default build uses the null backend.
 
-The IRC gateway terminates TLS (`b9baa0f`) and refuses a non-loopback bind
+The IRC gateway terminates TLS and refuses a non-loopback bind
 without a certificate, a key and a token file; only the validation path is
 exercised, not a real non-loopback bind. `+typing` is a NOTICE because
 `ovvc-remote` has no `set_typing`. Static musl is proven manually for
-the headless multi-call binary and the relay (`fd1d2db`); the GUI is a dynamic
+the headless multi-call binary and the relay; the GUI is a dynamic
 musl companion
 because eframe `dlopen`s X11, Wayland and Vulkan, and there is no CI musl job.
 Packaging files exist, but no packaged or signed release has been built or

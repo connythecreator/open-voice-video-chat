@@ -20,13 +20,16 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Repositories
 
-This checkout is the development tree and has no git remote. The published
-code lives in a separate checkout, `open-voice-video-chat`
-(https://github.com/connythecreator/open-voice-video-chat), which is a
-different history with its own `origin`. Changes move between the two
-deliberately, by fetching the public ref and cherry-picking the commits, so
-`git pull` here will not bring anything in. Do not assume that a change in one
-checkout exists in the other.
+This repository holds the daemon, the client facade, the CLI, the TUI, the GUI,
+the plugin host, the IRC gateway and the media crates. The foundation crates
+live in
+[`ovvc-utils`](https://github.com/connythecreator/ovvc-utils), and the optional
+server and the SDK live in
+[`ovvc-server`](https://github.com/connythecreator/ovvc-server) and
+[`ovvc-sdk`](https://github.com/connythecreator/ovvc-sdk). They are consumed by
+path, so clone all four as siblings under one `OVVC/` directory; the README
+shows the layout. A change that touches a foundation crate belongs in
+`ovvc-utils`, not here.
 
 ## Build and test
 
@@ -137,8 +140,8 @@ frame. When you change a wire shape:
 ## Commit and pull request
 
 * Write a short imperative commit subject, then explain the reason in the body
-  when the change is not obvious. Keep tool output, agent names and worktree
-  paths out of the message.
+  when the change is not obvious. Keep tool output and worktree paths out of
+  the message.
 * Keep a pull request focused. A cleanup, a wire change and a new feature are
   easier to review as separate changes.
 * Describe the verification you actually ran. A unit test run is useful, and a

@@ -27,7 +27,7 @@ refused at the boundary instead of being misread.
 | Media packet | 1 | `MEDIA_VERSION` |
 | Media key schedule | 2 | `MEDIA_KEY_VERSION` |
 
-The full pinned set of 19 values, including the plugin manifest ABI, is in
+The full pinned set of 20 values, including the plugin manifest ABI, is in
 [VERSIONS.md](VERSIONS.md) and is checked mechanically by
 `scripts/check-version-pins.sh`.
 

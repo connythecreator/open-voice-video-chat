@@ -54,7 +54,7 @@ are still unproven.
 ## Release engineering
 
 - [ ] Version bumped to `0.5.0` in the workspace, SDK and pins.
-- [ ] Dated `CHANGELOG.md` section, `docs/RELEASES.md` row and release notes
+- [ ] Dated `CHANGELOG.md` section, this gate document and the release notes
       agree on the same feature set.
 - [ ] Release artifacts: Windows MSI, AppImage, deb, rpm and Arch package, with
       `SHA256SUMS`.

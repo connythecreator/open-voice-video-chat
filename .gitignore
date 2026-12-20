@@ -27,6 +27,7 @@
 *.local.md
 *.local.toml
 /research/
+/ovvc-local/
 LOCAL-NOTES.md
 
 # Agent and editor state, plus throwaway test output.
@@ -61,7 +62,7 @@ __pycache__/
 /screenshots/
 /*-screenshot.png
 
-# Superpowers execution workspace (ledger and review scratch).
+# Local working directories and editor scratch.
 /.superpowers/
 
 # manual dev runner state

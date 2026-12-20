@@ -40,8 +40,9 @@ convergence noise (`log_only`, not a user-facing diagnostic). It stays in the
 repair-window evidence but does not fail the run. The gate fails only on the
 hard lines listed above.
 
-A Phase 2 failure is informative: it is the media-key restart bug the daemon
-team is fixing. The harness never edits the daemon to make a run pass.
+A Phase 2 failure is informative: it points at a media-key recovery problem
+rather than a network fault. The harness never edits the daemon to make a run
+pass.
 
 ## Prerequisites
 
@@ -57,8 +58,8 @@ team is fixing. The harness never edits the daemon to make a run pass.
   the user's real daemon (which commonly holds `41000`).
 
 The harness always uses fresh data directories under
-`/tmp/opencode/physical/` and `/tmp/ovvc-physical-<run-id>/`. It never touches
-`~/.local/share/ovvc` or the user's profile.
+`/tmp/ovvc-physical/`, staged on the remote host as `/tmp/ovvc-physical-<run-id>/`.
+It never touches `~/.local/share/ovvc` or the user's profile.
 
 ## Stage
 
@@ -91,7 +92,7 @@ PHASE=1 scripts/physical/run.sh     # Phase 1 only
 PHASE=2 scripts/physical/run.sh     # fresh call, then restart
 ```
 
-Environment overrides: `PC_IP` (default `192.168.1.5`), `PORT` (default
+Environment overrides: `PC_IP` (the PC's LAN address), `PORT` (default
 `45231`), `LAPTOP_HOST`, `SSH_KEY`, `REMOTE_DIR`, `GUILD`, `CHANNEL`,
 `WAIT_SECS`, `OUT_DIR`.
 
@@ -100,7 +101,7 @@ failed, `4` environment/staging failure.
 
 ## Evidence
 
-Every run writes under `/tmp/opencode/physical/<run-id>/`:
+Every run writes under `/tmp/ovvc-physical/<run-id>/`:
 
 - `evidence.txt` — narrative, firewall verdict, per-side stats, verdicts;
 - `phase1-*-stats.txt`, `phase2-*-stats.txt` — last probe sample per side;
@@ -122,7 +123,7 @@ IPC protocol the CLI uses, and never starts a daemon.
 
 ## Pis
 
-The Pi 4 (`192.168.1.101`) and Pi 3 (`192.168.1.189`) are aarch64. This
-directory stages x86_64 only. A Pi run needs a working aarch64 target and
-toolchain first; if the laptop is unreachable and that toolchain does not
-already exist, report the blocker instead of substituting loopback.
+A Raspberry Pi 4 or Pi 3 is aarch64. This directory stages x86_64 only. A Pi
+run needs a working aarch64 target and toolchain first; if the laptop is
+unreachable and that toolchain does not already exist, report the blocker
+instead of substituting loopback.

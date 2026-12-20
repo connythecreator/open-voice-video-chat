@@ -96,7 +96,7 @@ Hover a message → `[>] thread`. The thread opens in the transcript with
 the thread as a channel, the parent message shows `>>N`, and a search hit inside
 the thread must open the thread.
 
-### 7. Channel visibility (the `/ovvc/4` change)
+### 7. Channel visibility
 Remove `view channel` from `@everyone` for one channel. The other member's
 client must show `-- channel not visible --`, not an empty transcript, and the
 channel must leave their sidebar. Re-grant the bit; the channel must come back
@@ -125,7 +125,7 @@ a channel you cannot read must return `403`.
 - No moderation UI, no plugin UI, no emoji/stickers.
 - Plugins may react and notify only; a `/command` cannot post text.
 - Post-quantum signatures are hybrid on new events with a legacy read path, but
-  the PQ key is not yet bound to the author identity — do not claim PQ
-  authenticity.
+  the PQ key is not yet bound to the author identity outside the event that
+  carries it, so do not claim PQ authenticity on its own.
 - Threads are not in the sidebar by design; they hang off messages.
 - Three-machine, distro matrix, real capture and a signed release are unproven.

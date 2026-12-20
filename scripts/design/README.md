@@ -13,7 +13,7 @@ lists the exact strings, names and timestamps to seed into OpenPencil.
 
 | Frame | Resolution | Seeded content |
 | --- | --- | --- |
-| `main-chat.png` | 1180×760 | commune `The Guild`, `#general`, members Conleth/Ada/Grace, the fixed transcript and timestamps |
+| `main-chat.png` | 1180×760 | commune `The Guild`, `#general`, the seeded members, the fixed transcript and timestamps |
 | `settings-profile.png` | 1180×760 | `you` / `commune` tabs, profile rows, simple level |
 | `settings-appearance-1280x800.png` | 1280×800 | appearance tab, theme/density/motion/scale, contextual preview |
 | `settings-profile-1920x1080.png` | 1920×1080 | the same state at the large viewport |
@@ -47,7 +47,7 @@ real-window screenshot must use the same ICD.
 ```sh
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 WGPU_BACKEND=vulkan LIBGL_ALWAYS_SOFTWARE=1 \
-CARGO_TARGET_DIR=/home/conleth/.cache/ovvc-manual-target \
+CARGO_TARGET_DIR=/tmp/ovvc-manual-target \
   cargo test -p ovvc-gui --locked --test render parity_screenshots_are_written
 ```
 
@@ -64,7 +64,7 @@ state, and export it at the table's resolution. Do not scale after export.
 scripts/design/pixel-match.sh \
   target/design-preview/current/settings-appearance-1280x800.png \
   /path/to/openpencil-export.png \
-  --diff /tmp/opencode/settings-appearance.diff.png
+  --diff /tmp/ovvc-settings-appearance.diff.png
 ```
 
 Exit 0 means the frame is at or above 99%. The diff image marks every differing
@@ -77,7 +77,7 @@ The app and the design must share the same font, palette tokens, row heights,
 padding and crop. A lower bar hides layout drift. If a difference is only text
 antialiasing, fix the font/weight/size first; do not waive the check.
 
-## Blocked until
+## Before you compare
 
-The OpenPencil desktop app is running with the OVVC document open. The MCP tools
-cannot start the app or open a document for you.
+The OpenPencil desktop app must be running with the OVVC document open. This
+script only compares two images; it cannot start the app or open a document.
