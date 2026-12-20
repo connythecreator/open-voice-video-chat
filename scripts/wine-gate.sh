@@ -61,6 +61,15 @@ require() {
     fi
 }
 
+# Stop the current prefix's wineserver, releasing handles left by children.
+kill_wineserver() {
+    if command -v wineserver >/dev/null 2>&1; then
+        wineserver -k >/dev/null 2>&1 || true
+    elif [[ -x /usr/lib/x86_64-linux-gnu/wine/wineserver ]]; then
+        /usr/lib/x86_64-linux-gnu/wine/wineserver -k >/dev/null 2>&1 || true
+    fi
+}
+
 FAILURES=0
 
 record() {
@@ -188,7 +197,11 @@ for node in json.load(sys.stdin):
 prepare_camera() {
     # Wine's Media Foundation does not enumerate the host camera on this
     # machine, so the gate feeds a raw RGBA file through the test camera source.
-    # v4l2loopback is still probed and recorded for the native path.
+    # v4l2loopback is still probed and recorded for the native path. These
+    # variables are scoped here so the native Linux test run keeps its own
+    # camera expectations.
+    export OVVC_TEST_CAMERA=1
+    export OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba"
     if ! require ffmpeg; then
         say "stage 3 camera: ffmpeg missing; camera checks will be skipped"
         record camera skip "ffmpeg missing"
@@ -279,6 +292,11 @@ PY
     while IFS=$'\t' read -r package name executable; do
         [[ -z "$package" ]] && continue
         local log="$TESTS/${package}-${name}.log"
+        # Each binary owns its daemons and endpoints. Killing the prefix's
+        # wineserver between binaries releases any handle a crashed or leaked
+        # child left behind, so one suite cannot wedge the next.
+        kill_wineserver
+        sleep 1
         timeout "$limit" wine "$executable" --test-threads=1 > "$log" 2>&1
         local rc=$?
         local result
@@ -406,11 +424,7 @@ installer() {
         wait "$gui" 2>/dev/null
         # The wine loader exits before the window and its daemon do; stop the
         # prefix so the installed executable is not held open by the uninstall.
-        if command -v wineserver >/dev/null 2>&1; then
-            wineserver -k >/dev/null 2>&1
-        elif [[ -x /usr/lib/x86_64-linux-gnu/wine/wineserver ]]; then
-            /usr/lib/x86_64-linux-gnu/wine/wineserver -k >/dev/null 2>&1
-        fi
+        kill_wineserver
         sleep 2
         if [[ -s "$LOGS/gui-setup.png" ]]; then
             say "stage 5 installer: GUI screenshot $LOGS/gui-setup.png"
@@ -452,8 +466,6 @@ export WINEDEBUG=-all
 export OVVC_NET_ALLOW_LOCAL=1
 export PULSE_SINK=ovvc_out
 export PULSE_SOURCE=ovvc_out.monitor
-export OVVC_TEST_CAMERA=1
-export OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba"
 
 if [[ "$STAGE" == all || "$STAGE" == linux ]]; then
     linux_gate
