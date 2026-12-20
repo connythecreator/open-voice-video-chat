@@ -1006,35 +1006,39 @@ async fn killing_the_hub_rekeys_the_backup_and_resumes_audio() {
     // and the new hub each carry one decoded stream, not the old all-pairs
     // set.
     let new_epoch = snapshot_b.key_epoch;
-    let resumed = wait_for(
-        BUDGET,
-        "star audio to resume through the new hub",
-        || async {
-            let hub_stats =
-                audio_stats(&lab.clients[backup_index], lab.guild_id, lab.channel_id).await?;
-            let leaf_stats =
-                audio_stats(&lab.clients[third_index], lab.guild_id, lab.channel_id).await?;
-            let ready = hub_stats.epoch == new_epoch
-                && leaf_stats.epoch == new_epoch
-                && hub_stats.e2ee
-                && leaf_stats.e2ee
-                && hub_stats.peak > 0
-                && hub_stats.rms > AUDIBLE_RMS
-                && leaf_stats.peak > 0
-                && leaf_stats.rms > AUDIBLE_RMS;
-            ready.then_some((hub_stats, leaf_stats))
-        },
-    )
-    .await;
+    let deadline = Instant::now() + BUDGET;
+    let (hub_stats, leaf_stats) = loop {
+        let hub_stats = audio_stats(&lab.clients[backup_index], lab.guild_id, lab.channel_id)
+            .await
+            .expect("the backup reports audio stats");
+        let leaf_stats = audio_stats(&lab.clients[third_index], lab.guild_id, lab.channel_id)
+            .await
+            .expect("the third member reports audio stats");
+        let ready = hub_stats.epoch == new_epoch
+            && leaf_stats.epoch == new_epoch
+            && hub_stats.e2ee
+            && leaf_stats.e2ee
+            && hub_stats.peak > 0
+            && hub_stats.rms > AUDIBLE_RMS
+            && leaf_stats.peak > 0
+            && leaf_stats.rms > AUDIBLE_RMS;
+        if ready {
+            break (hub_stats, leaf_stats);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "star audio did not resume through the new hub: new epoch {new_epoch}, \
+             hub {hub_stats:?}, leaf {leaf_stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(
-        resumed.0.peers, 1,
-        "the new hub must decode the one surviving leaf, got {:?}",
-        resumed.0
+        hub_stats.peers, 1,
+        "the new hub must decode the one surviving leaf, got {hub_stats:?}"
     );
     assert_eq!(
-        resumed.1.peers, 1,
-        "the surviving leaf must decode only the new hub, got {:?}",
-        resumed.1
+        leaf_stats.peers, 1,
+        "the surviving leaf must decode only the new hub, got {leaf_stats:?}"
     );
     for index in [backup_index, third_index] {
         if let Some(daemon) = lab.take_daemon(index) {
