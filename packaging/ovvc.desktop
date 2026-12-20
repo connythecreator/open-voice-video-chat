@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OVVC
+GenericName=Encrypted voice and video chat
+Comment=Peer-to-peer, end-to-end encrypted text, voice and video
+Exec=ovvc-gui
+Icon=ovvc
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=chat;voice;video;p2p;encrypted;
+StartupNotify=true
+StartupWMClass=ovvc-gui

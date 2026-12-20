@@ -1,0 +1,9 @@
+[
+  {"action": "wait", "seconds": 8.0},
+  {"action": "assert_visible", "label": "open offline"},
+  {"action": "screenshot", "name": "syncing"},
+  {"action": "click", "label": "[>] open offline"},
+  {"action": "wait", "seconds": 1.5},
+  {"action": "screenshot", "name": "after-open-offline"},
+  {"action": "assert_changed", "from": "syncing", "to": "after-open-offline", "min": 100}
+]

@@ -1,0 +1,45 @@
+# nFPM configuration for the Windows MSI.
+#
+# The release workflow builds ovvc.exe on windows-latest, then runs:
+#   nfpm package -f packaging/nfpm-msi.yaml -p msi --target dist/ovvc-<version>-x64.msi
+#
+# The package is per-user, so it does not need elevation. The multi-call
+# executable is the only installed file; the GUI is its default mode and it
+# starts the daemon itself.
+name: ovvc
+arch: amd64
+version: ${NFPM_VERSION}
+release: 1
+version_schema: semver
+maintainer: OVVC maintainers <connythecreator@users.noreply.github.com>
+description: |
+  Peer-to-peer, end-to-end encrypted text, voice and video chat.
+  No central account, hosted message store or telemetry.
+homepage: https://github.com/connythecreator/open-voice-video-chat
+license: GPL-3.0-only
+
+contents:
+  - src: target/release/ovvc.exe
+    dst: /ovvc.exe
+
+msi:
+  arch: x64
+  product_name: OVVC
+  manufacturer: OVVC
+  # Keep this GUID stable so a newer release upgrades the previous install.
+  upgrade_code: "{5C347233-8F49-4119-BA89-69C139B2CA05}"
+  per_user: true
+  minimal_ui: true
+  # The Rust binary carries no VERSIONINFO resource. nFPM 2.49 refuses an MSI
+  # without one, so name the file version here. Keep it in step with the
+  # release version; the fourth field is the nFPM build number.
+  file_versions:
+    /ovvc.exe: "0.5.0.1"
+  upgrade:
+    allow_same_version: true
+    downgrade_error_message: A newer version of OVVC is already installed.
+  shortcuts:
+    - name: OVVC
+      target: /ovvc.exe
+      directory: ProgramMenuFolder
+      description: Launch OVVC

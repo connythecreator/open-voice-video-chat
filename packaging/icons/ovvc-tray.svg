@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ovvc hex terminal badge">
+  <title>ovvc hex terminal badge</title>
+  <desc>A solid accent hexagonal tile with the terminal prompt cut out, and the six swarm peers cut out at the hex vertices.</desc>
+  <rect width="64" height="64" fill="#080c09"/>
+
+  <!-- hexagonal badge -->
+  <path d="M32 9 L51 20.5 L51 43.5 L32 55 L13 43.5 L13 20.5 Z" fill="#5cff8a"/>
+
+  <!-- prompt and cursor cut out of the badge -->
+  <path d="M24 22.5 L36 32 L24 41.5" fill="none" stroke="#080c09" stroke-width="4.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="39" y="36.2" width="7" height="5.2" fill="#080c09"/>
+
+  <!-- peers cut out at the hex vertices -->
+  <g fill="#080c09">
+    <circle cx="32" cy="9" r="1.9"/>
+    <circle cx="51" cy="20.5" r="1.9"/>
+    <circle cx="51" cy="43.5" r="1.9"/>
+    <circle cx="32" cy="55" r="1.9"/>
+    <circle cx="13" cy="43.5" r="1.9"/>
+    <circle cx="13" cy="20.5" r="1.9"/>
+  </g>
+</svg>

@@ -1,0 +1,30 @@
+[package]
+name = "ovvc-rtc"
+description = "WebRTC audio transport for ovvc voice calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
+ovvc-crypto = { path = "../../../ovvc-utils/crates/ovvc-crypto" }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
+ovvc-nat = { path = "../../../ovvc-utils/crates/ovvc-nat" }
+blake3.workspace = true
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+if-addrs = "0.16"
+rcgen = { version = "0.14", default-features = false }
+p256 = { version = "0.14", features = ["ecdsa"] }
+rand.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

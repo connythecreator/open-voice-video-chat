@@ -1,0 +1,171 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ovvc-client",
+    "crates/ovvc-frontend",
+    "crates/ovvc-plugin",
+    "crates/ovvc-audio",
+    "crates/ovvc-rtc",
+    "crates/ovvc-video",
+    "crates/ovvc-theme",
+    "crates/ovvc-daemon",
+    "crates/ovvc-tui",
+    "crates/ovvc-cli",
+    "crates/ovvc",
+    "crates/ovvc-irc",
+    "crates/ovvc-gui",
+    "crates/ovvc-bench",
+]
+# `cargo run` at the workspace root launches the GUI. Because this is a virtual
+# manifest, `cargo run` needs exactly one package selected; the default member
+# is the multi-call `ovvc` front door, which opens the window without
+# arguments. A bare `cargo build`/`cargo test` at the root acts on that binary
+# only; use `--workspace` (or `-p <crate>`) for the rest, as the gate does.
+default-members = ["crates/ovvc"]
+[workspace.package]
+version = "0.5.0-alpha.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+# The locked egui 0.38 and eframe 0.38 stack requires rustc 1.95, so that is
+# the real floor for the workspace, not the 1.85 floor of edition 2024.
+rust-version = "1.95"
+readme = "README.md"
+keywords = ["chat", "p2p", "libp2p", "voice", "serverless"]
+categories = ["network-programming", "cryptography", "multimedia::audio"]
+# No crate is published to crates.io yet. Remove this per crate when a
+# deliberate crate release happens.
+publish = false
+
+# Debug builds spend most of their time in cryptography and compression. Build
+# those dependencies optimised even in dev/test profiles: a 600-event history
+# otherwise takes tens of seconds to verify. Debug info for our own crates (and
+# stepping through them) is unaffected.
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.postcard]
+opt-level = 3
+
+# ML-DSA-65 key generation, signing and verification are lattice arithmetic.
+# At the default dev opt-level the 1 KiB sign/verify test takes tens of
+# milliseconds per operation and its budget number is meaningless; optimising
+# the crate tree gives a figure close to the release build.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+# Disk is the scarce resource on the development machine. Full DWARF for every
+# dependency, and for every generic the dependencies monomorphise into our
+# crates, made target/debug/deps exceed 50 GB; the GUI and daemon binaries were
+# 350 MB each. Line tables for our own crates keep readable backtraces and
+# source stepping in ovvc code, while dropping debug info for dependencies is
+# barely noticeable when stepping through libp2p or egui.
+#
+# Incremental compilation is disabled for the same reason: its cache had grown
+# to 23 GB and is rebuilt from scratch after a profile change anyway. A cold
+# build is slightly slower, a rebuild is not much worse than an incremental
+# one at this workspace size, and the cache no longer silently fills the disk.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+# Release binaries ship to users, so strip the symbol table and let thin LTO
+# remove code that monomorphisation left behind. Fat LTO builds this workspace
+# too slowly to be worth the last few hundred kilobytes.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+# The pure feature keeps BLAKE3 on the Rust intrinsic path instead of
+# compiling SSE/AVX2 or NEON C with a host compiler. The media and control
+# planes are pure Rust, so BLAKE3 is the last place a host compiler could be
+# pulled in.
+blake3 = { version = "1", features = ["pure"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# Raw DEFLATE for the optional low-bandwidth sync-frame compression. It is
+# already in the dependency graph (image/deflate), pure Rust through
+# miniz_oxide, and small; no new native codec is introduced.
+hex = "0.4"
+# ML-DSA-65 (FIPS 204) signature backend for the hybrid envelope. The exact pin
+# is deliberate: the crate has not been independently audited yet. Default
+# features are off so `pkcs8` is not compiled; `zeroize` erases the seed and
+# expanded key on drop.
+rand = "0.8"
+# Reed-Solomon over GF(2^8) for the Phase 4.2 parity shards. The version is
+# pinned so a lockfile refresh cannot silently change the coding matrix; the
+# crate is maintained and this workspace does not hand-roll field arithmetic.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "macros"] }
+toml = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "signal", "process", "fs"] }
+# Hybrid X25519 + ML-KEM-768 media key agreement. The exact pin is deliberate:
+# the crate has not been independently audited yet.
+# Constant-time comparison for the key-confirmation tag. It is already in the
+# dalek tree, but a security primitive is named directly rather than inherited.
+subtle = "2"
+libc = "0.2"
+ksni = "0.3.7"
+notify-rust = "4.19"
+# The windowing backend is target-specific. Keep the common renderer features
+# here and let ovvc-gui add x11/wayland on Linux and dx12 on Windows.
+# `clipboard` is required for the GUI copy actions, Ctrl+C on selected text and
+# paste into the invite, join and composer fields. Default features stay off.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+egui = "0.38"
+# eframe has no `dx12` feature of its own; its `wgpu` feature reaches wgpu
+# through egui-wgpu/default. Naming `dx12` on the wgpu dependency makes the
+# Windows backend explicit instead of relying on that default. The version
+# must match egui-wgpu's wgpu (30 for the egui 0.38 stack) or the `dx12`
+# feature lands on a second, unused wgpu instance and eframe starts with no
+# implemented backend on Windows.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12"] }
+
+# The foundation crates live in the sibling `ovvc-utils` checkout. The sibling
+# layout is fixed: OVVC/{ovvc,ovvc-utils,ovvc-server,ovvc-sdk}.
+ovvc-core = { path = "../ovvc-utils/crates/ovvc-core" }
+ovvc-config = { path = "../ovvc-utils/crates/ovvc-config" }
+ovvc-store = { path = "../ovvc-utils/crates/ovvc-store" }
+ovvc-media = { path = "../ovvc-utils/crates/ovvc-media" }
+ovvc-control = { path = "../ovvc-utils/crates/ovvc-control" }
+ovvc-ipc = { path = "../ovvc-utils/crates/ovvc-ipc" }
+ovvc-client-api = { path = "../ovvc-utils/crates/ovvc-client-api" }
+ovvc-remote = { path = "../ovvc-utils/crates/ovvc-remote" }
+ovvc-net = { path = "../ovvc-utils/crates/ovvc-net" }
+
+# libp2p-noise 0.47.0 selects snow's ring resolver on native targets, which
+# pulls ring into the control plane. The vendored copy uses snow's pure-Rust
+# default resolver for SHA-256, ChaCha20-Poly1305, and its X25519 primitive
+# (curve25519-dalek 5). str0m-rust-crypto is vendored so the DTLS provider does
+# not pull in dimpl's rcgen feature and its aws-lc-sys CMake build.
+# libp2p-swarm is vendored only to relax its wasm-only wasm-bindgen-futures
+# pin, which otherwise conflicts with eframe's js-sys requirement before any
+# target is built.
+[patch.crates-io]
+libp2p-noise = { path = "../ovvc-utils/vendor/libp2p-noise" }
+libp2p-swarm = { path = "../ovvc-utils/vendor/libp2p-swarm" }
+str0m-rust-crypto = { path = "../ovvc-utils/vendor/str0m-rust-crypto" }

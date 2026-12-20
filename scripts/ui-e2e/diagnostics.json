@@ -1,0 +1,20 @@
+{
+  "name": "diagnostics",
+  "steps": [
+    {"action": "home"},
+    {"action": "open_settings"},
+    {"action": "click_tab", "label": "profile"},
+    {"action": "wait", "seconds": 0.5},
+    {"action": "screenshot", "name": "settings-profile-simple"},
+    {"action": "set_level", "level": 2},
+    {"action": "wait", "seconds": 0.5},
+    {"action": "screenshot", "name": "settings-profile-expert"},
+    {"action": "open_diagnostics"},
+    {"action": "assert_visible", "label": "diagnostics stay out of the main chat"},
+    {"action": "screenshot", "name": "diagnostics"},
+    {"action": "assert_no_overflow", "region": "window", "allow_vertical_scroll": true},
+    {"action": "key", "keys": "Escape"},
+    {"action": "wait", "seconds": 0.8},
+    {"action": "assert_visible", "label": "profile"}
+  ]
+}

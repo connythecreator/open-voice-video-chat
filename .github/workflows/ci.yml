@@ -1,0 +1,283 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The daemon end-to-end suites run several nodes on loopback. Without this
+  # the own-host dial policy refuses them and every suite times out connecting.
+  OVVC_NET_ALLOW_LOCAL: "1"
+
+jobs:
+  linux:
+    name: Linux, fmt, check, clippy and tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
+    steps:
+      - name: Check out ovvc
+        uses: actions/checkout@v4
+        with:
+          path: ovvc
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            bubblewrap
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces by default, which
+      # stops bubblewrap from creating the plugin sandbox. Lift the restriction
+      # and exercise the exact profile built by Sandbox::Bubblewrap::command:
+      # tmpfs root, allowlisted mounts, --die-with-parent and the entrypoint.
+      - name: Enable and smoke-test the plugin sandbox
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          cat > "$dir/plugin.sh" <<'EOF'
+          #!/bin/sh
+          echo sandbox-ok
+          EOF
+          chmod +x "$dir/plugin.sh"
+          args=(--unshare-all --die-with-parent --unshare-net --unshare-pid \
+            --unshare-ipc --unshare-uts --cap-drop ALL \
+            --tmpfs / --tmpfs /tmp --proc /proc --dev /dev \
+            --ro-bind "$dir" "$dir" --ro-bind /bin/sh /bin/sh)
+          for runtime in /lib /lib64 /usr/lib /usr/lib64; do
+            if [ -e "$runtime" ]; then
+              args+=(--ro-bind "$runtime" "$runtime")
+            fi
+          done
+          out="$(bwrap "${args[@]}" --clearenv --setenv PATH /usr/bin:/bin \
+            --chdir "$dir" -- "$dir/plugin.sh")"
+          test "$out" = "sandbox-ok"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The historical tree is not rustfmt-clean in every crate, because the
+      # GUI, TUI and media work landed from parallel branches. The blocking
+      # gate is the files this change touches. The workspace-wide check below
+      # keeps the remaining debt visible without blocking an unrelated fix.
+      - name: Format changed Rust files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BASE_SHA:-}" ]; then
+            base="$BASE_SHA"
+          elif [ -n "${BEFORE_SHA:-}" ] && \
+               [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base="$BEFORE_SHA"
+          else
+            base="$(git rev-list --max-parents=0 HEAD)"
+          fi
+          # Vendored crates keep their upstream formatting so a local rebase
+          # stays a one-line patch; only workspace files are gated here.
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR \
+            "$base" HEAD -- '*.rs' ':!vendor/**')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no Rust files changed"
+            exit 0
+          fi
+          printf '%s\n' "${files[@]}"
+          rustfmt --check --edition 2024 --config skip_children=true "${files[@]}"
+
+      - name: Workspace format debt
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+
+      # PipeWire is opt-in; keep the feature building even though the default
+      # Linux daemon uses the runtime-loaded ALSA backend.
+      - name: Check the opt-in PipeWire backend
+        run: cargo check -p ovvc-audio --features pipewire --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (workspace without the daemon and CLI end-to-end suites)
+        run: cargo test --workspace --locked --exclude ovvc-daemon --exclude ovvc-cli -- --test-threads=1
+
+      # The CLI e2e suite starts several chat processes on loopback and is the
+      # most load-sensitive part of the tree. The gate gives it three attempts;
+      # this is the same bound, not a blanket retry of unit tests.
+      - name: CLI end-to-end suites (three attempts)
+        run: |
+          for attempt in 1 2 3; do
+            if cargo test -p ovvc-cli --locked -- --test-threads=1; then
+              exit 0
+            fi
+            echo "ovvc-cli failed attempt $attempt of 3"
+          done
+          exit 1
+
+      - name: Daemon unit tests
+        run: cargo test -p ovvc-daemon --lib --locked
+
+      # The daemon E2E suites start real daemons and share ports and the
+      # camera. Run each file on one thread, as scripts/star-media-verify.sh
+      # does, so a loaded runner cannot make them fail for reasons the code
+      # does not have.
+      - name: Daemon end-to-end suites
+        run: |
+          for test in crates/ovvc-daemon/tests/*.rs; do
+            name=$(basename "$test" .rs)
+            ok=0
+            for attempt in 1 2 3; do
+              if cargo test -p ovvc-daemon --test "$name" --locked -- --test-threads=1; then
+                ok=1
+                break
+              fi
+              echo "$name failed attempt $attempt of 3"
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "$name failed three attempts"
+              exit 1
+            fi
+          done
+
+      # The diagnostic probe is not a shipped binary; its bin and tests are
+      # behind the probe feature, so the default test run skips them. Keep the
+      # hardware-free null-backend probe in CI explicitly.
+      - name: Audio probe
+        run: cargo test --locked -p ovvc-audio --features probe --test null_backend
+
+  msrv:
+    name: Minimum supported Rust version
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
+    steps:
+      - name: Check out ovvc
+        uses: actions/checkout@v4
+        with:
+          path: ovvc
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libvulkan-dev
+
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check on the minimum version
+        run: cargo check --workspace --locked
+
+  pins:
+    name: Cross-repository version pins
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ovvc
+    steps:
+      - name: Check out ovvc
+        uses: actions/checkout@v4
+        with:
+          path: ovvc
+          persist-credentials: false
+
+      - name: Check out ovvc-utils
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-utils
+          path: ovvc-utils
+          persist-credentials: false
+
+      - name: Check out ovvc-server
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-server
+          path: ovvc-server
+          persist-credentials: false
+
+      - name: Check out ovvc-sdk
+        uses: actions/checkout@v4
+        with:
+          repository: connythecreator/ovvc-sdk
+          path: ovvc-sdk
+          persist-credentials: false
+
+      - name: Check the pins
+        run: |
+          scripts/check-version-pins.sh \
+            --doc docs/VERSIONS.md \
+            --root ovvc=. --root ovvc-utils=../ovvc-utils \
+            --root ovvc-server=../ovvc-server --root ovvc-sdk=../ovvc-sdk

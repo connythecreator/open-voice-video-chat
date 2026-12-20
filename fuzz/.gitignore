@@ -1,0 +1,6 @@
+# The root .gitignore ignores generated fuzz corpora. The small seed corpus is
+# deliberate and checked in so `cargo fuzz run` starts inside the decoders
+# instead of spending its budget rejecting empty input. Regenerate it with:
+#   cargo test --manifest-path fuzz/Cargo.toml --test seeds
+!/corpus/
+!/corpus/**

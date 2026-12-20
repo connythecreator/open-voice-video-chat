@@ -1,0 +1,105 @@
+[package]
+name = "ovvc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.22"
+egui = "0.37"
+libfuzzer-sys = "0.4"
+ovvc-audio = { path = "../crates/ovvc-audio" }
+ovvc-core = { path = "../../ovvc-utils/crates/ovvc-core" }
+ovvc-gui = { path = "../crates/ovvc-gui", default-features = false, features = ["ui"] }
+ovvc-ipc = { path = "../../ovvc-utils/crates/ovvc-ipc" }
+ovvc-irc = { path = "../crates/ovvc-irc" }
+ovvc-media = { path = "../../ovvc-utils/crates/ovvc-media", features = ["fuzz"] }
+ovvc-net = { path = "../../ovvc-utils/crates/ovvc-net" }
+ovvc-store = { path = "../../ovvc-utils/crates/ovvc-store" }
+tempfile = "3"
+
+[[bin]]
+name = "event"
+path = "fuzz_targets/event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite"
+path = "fuzz_targets/invite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "irc_line"
+path = "fuzz_targets/irc_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "courier_fragment"
+path = "fuzz_targets/courier_fragment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_announcement"
+path = "fuzz_targets/fuzz_announcement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_store_open"
+path = "fuzz_targets/fuzz_store_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gui"
+path = "fuzz_targets/fuzz_gui.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_media_packet"
+path = "fuzz_targets/fuzz_media_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audio_loopback"
+path = "fuzz_targets/fuzz_audio_loopback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audio_decode"
+path = "fuzz_targets/fuzz_audio_decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[patch.crates-io]
+libp2p-noise = { path = "../../ovvc-utils/vendor/libp2p-noise" }
+str0m-rust-crypto = { path = "../../ovvc-utils/vendor/str0m-rust-crypto" }

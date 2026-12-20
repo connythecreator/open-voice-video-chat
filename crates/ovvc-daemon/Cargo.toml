@@ -1,0 +1,79 @@
+[package]
+name = "ovvc-daemon"
+description = "Local daemon that owns ovvc storage and networking for thin clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ovvc-daemon"
+path = "src/main.rs"
+
+[features]
+# Desktop notifications are runtime opt-in (`--notify`); the tray is on by
+# default through `daemon.tray`, and the `--tray` flag only forces it on. The
+# features decide whether the binaries are linked at all. Build with
+# `--no-default-features` for a lean daemon that never touches DBus.
+default = ["notify", "tray", "native-media"]
+# The platform's native capture backend. On Linux this builds V4L2; on Windows
+# the camera backend is selected by cfg. PipeWire audio stays opt-in so a
+# default Linux build needs no PipeWire development headers.
+native-media = ["v4l2"]
+# The live PipeWire audio device backend, opt-in on Linux. Build with
+# `--features pipewire` when the PipeWire development headers are installed.
+# The default Linux daemon already carries the ALSA backend,
+# which is loaded from `libasound` at run time and needs no build-time headers.
+pipewire = ["ovvc-audio/pipewire"]
+# Desktop notifications through the freedesktop notification service.
+notify = ["dep:notify-rust"]
+# StatusNotifierItem system tray icon (KDE/freedesktop).
+tray = ["dep:ksni"]
+# The V4L2 camera source. It builds the v4l crate, whose bindings need libclang
+# and the kernel headers, so it stays off by default like the video crate's own
+# feature. Screen capture works without it.
+v4l2 = ["ovvc-video/v4l2"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+futures = "0.3"
+notify-rust = { workspace = true, optional = true }
+ovvc-audio = { path = "../ovvc-audio" }
+ovvc-client = { path = "../ovvc-client" }
+ovvc-config = { path = "../../../ovvc-utils/crates/ovvc-config" }
+ovvc-control = { path = "../../../ovvc-utils/crates/ovvc-control" }
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
+ovvc-crypto = { path = "../../../ovvc-utils/crates/ovvc-crypto" }
+ovvc-ipc = { path = "../../../ovvc-utils/crates/ovvc-ipc" }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
+ovvc-nat = { path = "../../../ovvc-utils/crates/ovvc-nat" }
+ovvc-net = { path = "../../../ovvc-utils/crates/ovvc-net" }
+ovvc-plugin = { path = "../ovvc-plugin" }
+ovvc-rtc = { path = "../ovvc-rtc" }
+ovvc-video = { path = "../ovvc-video" }
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true }
+
+# ksni is a Linux/StatusNotifierItem library. Keeping it target-specific means
+# the `tray` feature is inert on Windows instead of pulling DBus into the
+# build; the tray moves into the GUI process there in the next slice.
+[target.'cfg(unix)'.dependencies]
+ksni = { workspace = true, optional = true }
+libc.workspace = true
+
+[dev-dependencies]
+egui.workspace = true
+libc.workspace = true
+ovvc-gui = { path = "../ovvc-gui", default-features = false, features = ["ui"] }
+ovvc-remote = { path = "../../../ovvc-utils/crates/ovvc-remote" }
+tempfile.workspace = true
