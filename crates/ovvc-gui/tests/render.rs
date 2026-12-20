@@ -30,12 +30,12 @@ use ovvc_core::{
     SignedEvent,
 };
 use ovvc_gui::state::{
-    Action, AppState, DetailLevel, Dialog, RequestTag, ScreenView, SettingsScope, SettingsTab,
-    WizardStep,
+    Action, AppState, DetailLevel, Dialog, FriendsSection, RequestTag, ScreenView, SettingsScope,
+    SettingsTab, WizardStep,
 };
 use ovvc_ipc::{
-    CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, IpcError, PeerSnapshot, Reply, SearchHit,
-    VideoOptions, VideoSourceKind, VoiceAudioStats,
+    CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, FriendEntry, FriendState, IpcError,
+    PeerSnapshot, Reply, SearchHit, VideoOptions, VideoSourceKind, VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
@@ -61,6 +61,14 @@ fn other() -> Identity {
 
 fn third() -> Identity {
     Identity::from_seed([11u8; 32])
+}
+
+fn fifth() -> Identity {
+    Identity::from_seed([15u8; 32])
+}
+
+fn sixth() -> Identity {
+    Identity::from_seed([17u8; 32])
 }
 
 fn event(author: &Identity, seq: u64, kind: EventKind) -> SignedEvent {
@@ -918,6 +926,18 @@ fn press_escape(harness: &mut egui_kittest::Harness<'_, AppState>) {
     harness.step();
 }
 
+/// Click the first control whose AccessKit label contains `needle` and settle
+/// the frame. Used for rows whose label carries live presence text.
+fn click_label_containing(harness: &mut egui_kittest::Harness<'_, AppState>, needle: &str) {
+    use egui_kittest::kittest::Queryable;
+    let node = harness
+        .query_all_by(|node| node.label().is_some_and(|label| label.contains(needle)))
+        .next()
+        .unwrap_or_else(|| panic!("no control containing {needle:?}"));
+    node.click();
+    harness.run();
+}
+
 /// Every AccessKit label and value in the frame, the same text an assistive
 /// technology reads and the fuzz harness asserts on.
 fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
@@ -1418,6 +1438,49 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
             .query_by_label("[>] join a friend instead")
             .is_some(),
         "invite should offer the join path"
+    );
+}
+
+#[test]
+fn streamer_mode_hides_the_invite_address_and_code() {
+    let mut addresses = populated_state();
+    addresses.dialog = Dialog::Invite;
+    addresses.invite_code.clear();
+    addresses.streamer_mode = true;
+    let texts = parity_visible_texts(addresses);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("addresses hidden while streaming")),
+        "streamer mode should say the addresses are hidden: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("203.0.113.7")),
+        "streamer mode leaked the invite address: {texts:?}"
+    );
+
+    let mut code = populated_state();
+    code.dialog = Dialog::Invite;
+    code.invite_code = "ovvc://invite/example".to_string();
+    code.streamer_mode = true;
+    let texts = parity_visible_texts(code);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("invite code hidden while streaming")),
+        "streamer mode should hide the code: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("ovvc://invite/example")),
+        "streamer mode leaked the invite code: {texts:?}"
+    );
+
+    let privacy = parity_visible_texts(settings_state(SettingsTab::Privacy, DetailLevel::Simple));
+    assert!(
+        privacy.iter().any(|text| text.contains("streamer mode")),
+        "the privacy tab is missing the streamer toggle: {privacy:?}"
     );
 }
 
@@ -2587,6 +2650,26 @@ fn parity_states() -> Vec<(&'static str, AppState)> {
         ),
         ("settings-voice-video", voice_settings_state()),
         (
+            "settings-privacy",
+            settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        ),
+        (
+            "settings-notifications",
+            settings_state(SettingsTab::Notifications, DetailLevel::Simple),
+        ),
+        (
+            "settings-accessibility",
+            settings_state(SettingsTab::Accessibility, DetailLevel::Simple),
+        ),
+        (
+            "settings-keybinds",
+            settings_state(SettingsTab::Keybinds, DetailLevel::Simple),
+        ),
+        (
+            "settings-advanced",
+            settings_state(SettingsTab::Advanced, DetailLevel::Simple),
+        ),
+        (
             "settings-network",
             settings_state(SettingsTab::Overview, DetailLevel::Simple),
         ),
@@ -2903,6 +2986,11 @@ fn voice_grid_state(share: bool) -> AppState {
 
 fn voice_settings_state() -> AppState {
     let mut state = settings_state(SettingsTab::VoiceVideo, DetailLevel::Simple);
+    state.capabilities = vec![
+        ovvc_ipc::CAP_VIDEO_OPTIONS.to_string(),
+        ovvc_ipc::CAP_VOICE_INPUT.to_string(),
+        ovvc_ipc::CAP_SCREEN_AUDIO.to_string(),
+    ];
     state.video_options = Some(VideoOptions::default());
     state.voice.audio = Some(VoiceAudioStats {
         backend: "null".to_string(),
@@ -3228,7 +3316,11 @@ fn the_settings_tabs_match_the_design() {
         "voice and video; every value starts as a deliberate choice or an explicit off",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "audio processing",
+        "noise gate",
+        "automatic gain",
     ] {
         assert!(
             voice_texts.iter().any(|text| text.contains(expected)),
@@ -3310,6 +3402,7 @@ fn the_settings_tabs_match_the_design() {
     let mut keybind_rows = vec![
         "keys for voice and calls; push-to-talk is fixed to F8 here",
         "push-to-talk key",
+        "push-to-mute key",
     ];
     #[cfg(feature = "unbacked-ui")]
     keybind_rows.push("configurable bindings");
@@ -3370,7 +3463,7 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             .rect()
     };
     let first = left(&two, "allow non-friend dms");
-    let last = left(&two, "blocked users");
+    let last = left(&two, "add from this commune");
     assert!(
         last.left() > first.left() + 60.0,
         "1180x760 must show two columns: first {first:?}, last {last:?}"
@@ -3388,8 +3481,8 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
     );
     three.run();
     let first = left(&three, "allow non-friend dms");
-    let middle = left(&three, "friend requests");
-    let last = left(&three, "blocked users");
+    let middle = left(&three, "streamer mode");
+    let last = left(&three, "add from this commune");
     assert!(
         first.left() < middle.left() && middle.left() < last.left(),
         "1920x1080 must show three columns: {first:?}, {middle:?}, {last:?}"
@@ -3400,6 +3493,29 @@ fn the_settings_changer_uses_two_and_three_columns_without_overflow() {
             "a settings row overflowed the 1920 window: {rect:?}"
         );
     }
+}
+
+/// The narrow layout puts the level rail below the list inside the scroll
+/// area. It must not be placed beside the list, where it clips off the right
+/// edge of a 760-wide window.
+#[test]
+fn the_settings_rail_stays_inside_a_760_window() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut harness = harness_with(
+        settings_state(SettingsTab::Privacy, DetailLevel::Simple),
+        [760.0, 480.0],
+    );
+    harness.run();
+    let rect = harness
+        .query_all_by_label("detail level (global)")
+        .next()
+        .expect("the level rail is missing")
+        .rect();
+    assert!(
+        rect.right() <= 760.0,
+        "the level rail clipped the 760 window: {rect:?}"
+    );
 }
 
 /// One datum, one home. A setting row must not be drawn on two tabs, and the
@@ -3423,6 +3539,10 @@ fn every_settings_row_has_one_home() {
         "presence visibility",
         "input device",
         "push-to-talk key",
+        "push-to-mute key",
+        "echo cancellation",
+        "priority speaker",
+        "bitrate ceiling",
     ];
     // Planned rows only exist in a design-review build.
     #[cfg(feature = "unbacked-ui")]
@@ -3443,8 +3563,10 @@ fn every_settings_row_has_one_home() {
                 "diagnostics" => tab == SettingsTab::Advanced,
                 #[cfg(feature = "unbacked-ui")]
                 "proxy" => tab == SettingsTab::Advanced,
-                "input device" => tab == SettingsTab::VoiceVideo,
-                "push-to-talk key" => tab == SettingsTab::Keybinds,
+                "input device" | "echo cancellation" | "priority speaker" | "bitrate ceiling" => {
+                    tab == SettingsTab::VoiceVideo
+                }
+                "push-to-talk key" | "push-to-mute key" => tab == SettingsTab::Keybinds,
                 "connection" => false,
                 _ => false,
             };
@@ -3778,10 +3900,6 @@ fn the_plugins_tab_and_unbacked_rows_are_absent_by_default() {
                 "experimental flags",
                 "developer mode",
                 "reset settings",
-                "input mode",
-                "input sensitivity",
-                "echo cancellation",
-                "noise suppression",
             ] {
                 assert!(
                     !texts.iter().any(|text| text.contains(banned)),
@@ -4238,7 +4356,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let texts = visible_texts(&harness);
     // The tile grid is the single home for the participant captions; the old
     // duplicate "participants" strip is gone.
-    for expected in ["Conleth [spk] [you]", "Ada", "Grace", "[v] camera: on"] {
+    for expected in ["Conleth [you]", "Ada", "Grace", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
@@ -4259,12 +4377,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in [
-        "[sharing] Ada",
-        "Conleth [spk] [you]",
-        "Ada",
-        "[v] camera: on",
-    ] {
+    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "[v] camera: on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"
@@ -4442,6 +4555,79 @@ fn dm_window_state() -> AppState {
     state.dm.select(GuildId([6; 32]));
     state.dm.channel = Some(ChannelId([7; 16]));
     state.dm.messages = state.messages.clone();
+    state
+}
+
+/// A Friends/DM page with one accepted friend who already has a
+/// conversation, one accepted friend with no conversation, and one row in
+/// each of the pending and blocked sections.
+fn friends_rail_state() -> AppState {
+    let mut state = populated_state();
+    state.members.push(member(&fourth(), "Dana"));
+    state.members.push(member(&fifth(), "Eve"));
+    state.members.push(member(&sixth(), "Mallory"));
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: GUILD,
+        author: fourth().author_id(),
+        status: PresenceStatus::Away,
+    });
+
+    let entry = |author: &Identity, state: FriendState| FriendEntry {
+        author: author.author_id(),
+        state,
+        last_event: None,
+        last_lamport: 0,
+    };
+    state.apply_reply(
+        RequestTag::Friends,
+        Ok(Reply::Friends(vec![
+            entry(&other(), FriendState::Friends),
+            entry(&fourth(), FriendState::Friends),
+            entry(&third(), FriendState::Incoming),
+            entry(&fifth(), FriendState::Outgoing),
+            entry(&sixth(), FriendState::Blocked),
+        ])),
+    );
+
+    // Only the selected guild's control roster carries last-seen. Dana is
+    // Away, so her row is the one that can show it.
+    let base = ovvc_control::ControlSession::new(
+        GUILD,
+        ovvc_control::SessionId::for_guild(GUILD),
+        ovvc_control::ElectionConfig::default(),
+        [fourth().author_id()],
+    )
+    .snapshot(0);
+    state.control = Some(ovvc_control::ControlSnapshot {
+        roster: vec![ovvc_control::RosterMember {
+            author: fourth().author_id(),
+            display_name: "Dana".to_string(),
+            capabilities: ovvc_control::Capabilities::default(),
+            joined_at_ms: 1_700_000_000_000,
+            last_seen_ms: 1_700_000_300_000,
+            presence: PresenceStatus::Away,
+        }],
+        voice: Vec::new(),
+        ..base
+    });
+
+    let dm = GuildMeta {
+        id: GuildId([6; 32]),
+        name: "ada, conleth".to_string(),
+        founder: me().author_id(),
+        created_at: 1_700_000_100,
+    };
+    state.dm.open_window();
+    state.dm.conversations = vec![DirectConversation {
+        guild: dm.clone(),
+        peer: MemberInfo {
+            guild_id: dm.id,
+            author: other().author_id(),
+            display_name: "Ada".to_string(),
+            joined_at: 1_700_000_000,
+        },
+    }];
+    state.dm_unread.insert(dm.id, 2);
     state
 }
 
@@ -4683,7 +4869,338 @@ fn the_dm_window_renders_its_list_transcript_and_profile() {
     narrow.run();
 }
 
-// --- threads ---------------------------------------------------------------
+// --- friends and the DM rail ----------------------------------------------
+
+#[test]
+fn the_friends_rail_filters_all_online_pending_and_blocked() {
+    for (section, present, absent) in [
+        (
+            FriendsSection::All,
+            vec!["Ada, * online", "Dana, ~ away"],
+            vec!["Grace", "Eve", "Mallory"],
+        ),
+        (
+            FriendsSection::Online,
+            vec!["Ada, * online"],
+            vec!["Dana", "Grace", "Eve", "Mallory"],
+        ),
+        (
+            FriendsSection::Pending,
+            vec!["Grace", "Eve"],
+            vec!["Ada", "Dana", "Mallory"],
+        ),
+        (
+            FriendsSection::Blocked,
+            vec!["Mallory"],
+            vec!["Ada", "Dana", "Grace", "Eve"],
+        ),
+    ] {
+        let mut state = friends_rail_state();
+        state.dm.friends_section = section;
+        let mut harness = harness_with(state, [1180.0, 760.0]);
+        harness.run();
+        let texts = visible_texts(&harness);
+        for label in [
+            "friends: all",
+            "friends: online",
+            "friends: pending",
+            "friends: blocked",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "the rail is missing the {label:?} tab: {texts:?}"
+            );
+        }
+        for needle in present {
+            assert!(
+                texts.iter().any(|text| text.contains(needle)),
+                "{section:?} is missing {needle:?}: {texts:?}"
+            );
+        }
+        for needle in absent {
+            assert!(
+                !texts.iter().any(|text| text.contains(needle)),
+                "{section:?} leaked {needle:?}: {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_friends_rail_shows_the_empty_state_for_each_section() {
+    for (section, line) in [
+        (
+            FriendsSection::All,
+            "no friends yet. requests and accepted friendships appear here.",
+        ),
+        (FriendsSection::Online, "no friends are online right now."),
+        (FriendsSection::Pending, "no pending requests."),
+        (FriendsSection::Blocked, "no blocked users."),
+    ] {
+        let mut state = populated_state();
+        state.members.clear();
+        state.friends.clear();
+        state.dm.open_window();
+        state.dm.friends_section = section;
+        let mut harness = harness_with(state, [760.0, 480.0]);
+        harness.run();
+        let texts = visible_texts(&harness);
+        assert!(
+            texts.iter().any(|text| text == line),
+            "{section:?} does not name its empty state: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn the_dms_entry_opens_the_friends_home_in_one_action() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[dms]")
+        .expect("the main window has no DM entry")
+        .click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::OpenDmWindow)),
+        "the [dms] entry did not open the friends page: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn friend_rows_dispatch_accept_decline_block_unblock_and_remove() {
+    // Incoming accept and decline.
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::Pending;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("accept friend request from Grace")
+        .expect("the pending rail has no accept control")
+        .click();
+    harness.run();
+    harness
+        .query_by_label("decline friend request from Grace")
+        .expect("the pending rail has no decline control")
+        .click();
+    harness.run();
+    let dispatched = actions.borrow();
+    assert!(
+        dispatched.iter().any(|action| matches!(
+            action,
+            Action::RespondFriendRequest {
+                guild_id: GUILD,
+                peer,
+                accepted: true,
+            } if *peer == third().author_id()
+        )),
+        "accept did not route to the existing friend write: {dispatched:?}"
+    );
+    assert!(
+        dispatched.iter().any(|action| matches!(
+            action,
+            Action::RespondFriendRequest {
+                guild_id: GUILD,
+                peer,
+                accepted: false,
+            } if *peer == third().author_id()
+        )),
+        "decline did not route to the existing friend write: {dispatched:?}"
+    );
+
+    // Accepted friend: remove and block.
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::All;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("remove Ada from friends")
+        .expect("the friend row has no remove control")
+        .click();
+    harness.run();
+    harness
+        .query_by_label("block Ada")
+        .expect("the friend row has no block control")
+        .click();
+    harness.run();
+    let dispatched = actions.borrow();
+    assert!(
+        dispatched.iter().any(|action| matches!(
+            action,
+            Action::RespondFriendRequest {
+                guild_id: GUILD,
+                peer,
+                accepted: false,
+            } if *peer == other().author_id()
+        )),
+        "remove did not route to the existing friend write: {dispatched:?}"
+    );
+    assert!(
+        dispatched.iter().any(|action| matches!(
+            action,
+            Action::SetPeerBlocked {
+                peer,
+                blocked: true,
+            } if *peer == other().author_id()
+        )),
+        "block did not route to the existing local block: {dispatched:?}"
+    );
+
+    // Blocked: unblock.
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::Blocked;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("unblock Mallory")
+        .expect("the blocked rail has no unblock control")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::SetPeerBlocked {
+                peer,
+                blocked: false,
+            } if *peer == sixth().author_id()
+        )),
+        "unblock did not route to the existing local block: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_friends_rail_adds_a_commune_member() {
+    let peer = Identity::from_seed([19u8; 32]);
+    let mut state = friends_rail_state();
+    state.members.push(member(&peer, "Noor"));
+    state.dm.friends_section = FriendsSection::All;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("add friend Noor")
+        .expect("the friends rail does not offer the current member")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::SendFriendRequest { guild_id, peer: target }
+                if *guild_id == GUILD && *target == peer.author_id()
+        )),
+        "add did not route to the existing friend request: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_profile_add_friend_uses_the_same_friend_request() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut state = populated_state();
+    state.dialog = Dialog::Profile;
+    state.profile_guild = Some(GUILD);
+    state.profile_author = Some(fourth().author_id());
+    state.profile = Some(profile(&fourth(), "Dana"));
+    state.profile_stale = false;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    harness
+        .query_by_label("[+] add friend")
+        .expect("the profile has no friend action")
+        .click();
+    harness.run();
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::SendFriendRequest { guild_id, peer }
+                if *guild_id == GUILD && *peer == fourth().author_id()
+        )),
+        "the profile's add action did not use the friends state path: {:?}",
+        actions.borrow()
+    );
+}
+
+#[test]
+fn the_dm_rail_opens_the_right_conversation_and_marks_the_active_one() {
+    // An existing conversation is selected, not reopened.
+    let dm_guild = GuildId([6; 32]);
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::All;
+    state.dm.selected = Some(dm_guild);
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    click_label_containing(&mut harness, "Ada,");
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::SelectDm { guild_id } if *guild_id == dm_guild)),
+        "clicking an existing friend did not select its conversation: {:?}",
+        actions.borrow()
+    );
+
+    // A friend with no conversation asks the daemon to open one in the shared
+    // commune context.
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::All;
+    state.dm.selected = None;
+    let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
+    harness.run();
+    click_label_containing(&mut harness, "Dana,");
+    assert!(
+        actions.borrow().iter().any(|action| matches!(
+            action,
+            Action::OpenDirectMessage { context, peer }
+                if *context == GUILD && *peer == fourth().author_id()
+        )),
+        "clicking a friend without a conversation did not open one: {:?}",
+        actions.borrow()
+    );
+
+    // The active conversation is highlighted on both the friend row and the
+    // conversation list, so the rail says which thread is open.
+    let mut state = friends_rail_state();
+    state.dm.friends_section = FriendsSection::All;
+    state.dm.selected = Some(dm_guild);
+    let mut harness = harness_with(state, [1180.0, 760.0]);
+    harness.run();
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let friend = harness
+        .query_all_by(|node| node.label().is_some_and(|label| label.contains("Ada,")))
+        .next()
+        .expect("the active friend row");
+    assert_eq!(
+        friend.accesskit_node().description().unwrap_or_default(),
+        "current direct conversation"
+    );
+    let conversation = harness
+        .query_by_label("open conversation with Ada")
+        .expect("the active conversation row");
+    assert_eq!(
+        conversation
+            .accesskit_node()
+            .description()
+            .unwrap_or_default(),
+        "current conversation"
+    );
+}
+
+#[test]
+fn the_dm_rail_renders_at_the_two_review_widths() {
+    for size in [[1180.0, 760.0], [760.0, 480.0]] {
+        let mut state = friends_rail_state();
+        state.dm.friends_section = FriendsSection::All;
+        let mut harness = harness_with(state, size);
+        harness.run();
+    }
+}
 
 const THREAD: ChannelId = ChannelId([12; 16]);
 
@@ -5111,10 +5628,18 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "audio",
         "input device",
         "output device",
-        "push-to-talk",
+        "input mode",
+        "input sensitivity",
+        "noise gate",
+        "automatic gain",
+        "echo cancellation",
+        "push-to-mute",
+        "priority speaker",
         "microphone level",
         "camera",
         "camera device",
+        "camera resolution",
+        "camera frame rate",
         "screen share",
         "screen resolution",
         "720p",
@@ -5123,10 +5648,16 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "screen frame rate",
         "15 fps",
         "share cursor",
+        "share audio",
         "video quality",
         "sharp",
         "balanced",
         "light",
+        "encoding",
+        "hardware acceleration",
+        "bitrate ceiling",
+        "effective encoder",
+        "vp9",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
@@ -5137,7 +5668,9 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
 
 #[test]
 fn the_voice_settings_controls_emit_video_options() {
-    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    // Tall enough that every group is on-screen and clickable; the real
+    // window scrolls instead.
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 2200.0]);
     harness.run();
     harness
         .query_by_label("screen resolution: 720p")
@@ -5171,6 +5704,152 @@ fn the_voice_settings_controls_emit_video_options() {
             .screen_fps,
         10,
         "10 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera resolution: 720p")
+        .expect("the camera 720p control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    let changed = changed.expect("camera 720p must emit SetVideoOptions");
+    assert_eq!(
+        (changed.camera_width, changed.camera_height),
+        (1280, 720),
+        "camera 720p did not set 1280x720"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("camera frame rate: 60 fps")
+        .expect("the camera 60 fps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("camera 60 fps must emit SetVideoOptions")
+            .camera_fps,
+        60,
+        "camera 60 fps did not set the frame rate"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("hardware acceleration")
+        .last()
+        .expect("the hardware acceleration control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        !changed
+            .expect("hardware acceleration must emit SetVideoOptions")
+            .hardware_accel,
+        "the hardware toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_all_by_label("share audio")
+        .last()
+        .expect("the share-audio control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert!(
+        changed
+            .expect("share audio must emit SetVideoOptions")
+            .screen_audio,
+        "the share-audio toggle did not flip"
+    );
+
+    actions.borrow_mut().clear();
+    harness
+        .query_by_label("bitrate ceiling: 2 Mbps")
+        .expect("the 2 Mbps control should be in the accessibility tree")
+        .click();
+    harness.run();
+    let changed = actions.borrow().iter().find_map(|action| match action {
+        Action::SetVideoOptions(options) => Some(options.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        changed
+            .expect("2 Mbps must emit SetVideoOptions")
+            .bitrate_kbps,
+        2000,
+        "the bitrate ceiling did not apply"
+    );
+}
+
+#[test]
+fn the_voice_input_toggles_emit_settings() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(voice_settings_state(), [1920.0, 1080.0]);
+    harness.run();
+
+    for (label, check) in [
+        (
+            "push-to-mute",
+            (|settings: &ovvc_ipc::VoiceInputSettings| !settings.push_to_mute)
+                as fn(&ovvc_ipc::VoiceInputSettings) -> bool,
+        ),
+        (
+            "priority speaker",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.priority_speaker,
+        ),
+        (
+            "echo cancellation",
+            |settings: &ovvc_ipc::VoiceInputSettings| settings.echo_cancellation,
+        ),
+    ] {
+        actions.borrow_mut().clear();
+        harness
+            .query_all_by_label(label)
+            .last()
+            .unwrap_or_else(|| panic!("missing {label:?}"))
+            .click();
+        harness.run();
+        let changed = actions.borrow().iter().find_map(|action| match action {
+            Action::SetVoiceInput(settings) => Some(settings.clone()),
+            _ => None,
+        });
+        let changed = changed.unwrap_or_else(|| panic!("{label:?} did not emit SetVoiceInput"));
+        assert!(check(&changed), "{label:?} did not flip its setting");
+    }
+}
+
+#[test]
+fn the_fullscreen_share_draws_over_the_call() {
+    let mut state = voice_grid_state(true);
+    state.voice.screen_fullscreen = true;
+    let texts = parity_visible_texts(state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("waiting for the first screen frame")),
+        "the fullscreen share did not draw: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("exit fullscreen share") || text.contains("[x] exit")),
+        "the fullscreen share has no exit control: {texts:?}"
     );
 }
 

@@ -69,6 +69,10 @@ pub struct FfmpegSettings {
     pub preset: String,
     /// Constant quality, passed as `-crf` for the libavcodec encoders.
     pub crf: u32,
+    /// Optional bitrate ceiling in kbps. `0` keeps constant-quality mode.
+    /// A positive value passes `-b:v`/`-maxrate` and, for libvpx, keeps the CRF
+    /// as a constrained-quality floor.
+    pub bitrate_kbps: u32,
     /// Maximum frames between keyframes.
     ///
     /// This is a ceiling. [`FfmpegEncoder::new`] clamps it to one second of
@@ -90,6 +94,7 @@ impl Default for FfmpegSettings {
             codec: "libvpx-vp9".to_string(),
             preset: "8".to_string(),
             crf: 35,
+            bitrate_kbps: 0,
             keyframe_interval: 60,
             // One slot: the encoder is the slow stage, so a second waiting
             // frame only buys a staler picture. The ignored latency harness
@@ -279,7 +284,11 @@ impl FfmpegEncoder {
             args.push("-lag-in-frames".to_string());
             args.push("0".to_string());
             args.push("-b:v".to_string());
-            args.push("0".to_string());
+            args.push(if settings.bitrate_kbps > 0 {
+                format!("{}k", settings.bitrate_kbps)
+            } else {
+                "0".to_string()
+            });
             args.push("-crf".to_string());
             args.push(settings.crf.to_string());
             // Screen capture is what this encoder is for, and libvpx's
@@ -321,6 +330,16 @@ impl FfmpegEncoder {
         if settings.codec == "libsvtav1" {
             args.push("-svtav1-params".to_string());
             args.push("pred-struct=1".to_string());
+        }
+        if settings.bitrate_kbps > 0 && settings.codec != "libvpx-vp9" {
+            // A ceiling for weak links. Two seconds of buffer bounds the
+            // burst without adding encoder latency.
+            args.push("-b:v".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps));
+            args.push("-maxrate".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps));
+            args.push("-bufsize".to_string());
+            args.push(format!("{}k", settings.bitrate_kbps.saturating_mul(2)));
         }
         args.push("-g".to_string());
         args.push(gop.to_string());
@@ -884,6 +903,22 @@ impl AutoEncoder {
         } else {
             format!("{} has no {} encoder", settings.binary, settings.codec)
         };
+        // A hardware encoder that cannot start must not drop the call to a
+        // different wire codec. Retry the software VP9 encoder that the video
+        // transport actually carries before considering the AV1 fallback.
+        if settings.codec != "libvpx-vp9" {
+            let mut software = settings.clone();
+            software.codec = "libvpx-vp9".to_string();
+            software.extra_args.clear();
+            if ffmpeg_supports_encoder(&software.binary, &software.codec)
+                && let Ok(encoder) = FfmpegEncoder::new(info, software)
+            {
+                return Ok(Self {
+                    inner: Box::new(encoder),
+                    detail: format!("ffmpeg libvpx-vp9 ({reason})"),
+                });
+            }
+        }
         let (inner, backend) = pure_fallback(info, settings)?;
         Ok(Self {
             inner,

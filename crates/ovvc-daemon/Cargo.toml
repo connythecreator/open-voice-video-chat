@@ -25,8 +25,8 @@ default = ["notify", "tray", "native-media"]
 # default Linux build needs no PipeWire development headers.
 native-media = ["v4l2"]
 # The live PipeWire audio device backend, opt-in on Linux. Build with
-# `--features pipewire` after `source scripts/audio-dev-env.sh` when the headers
-# are not installed. The default Linux daemon already carries the ALSA backend,
+# `--features pipewire` when the PipeWire development headers are installed.
+# The default Linux daemon already carries the ALSA backend,
 # which is loaded from `libasound` at run time and needs no build-time headers.
 pipewire = ["ovvc-audio/pipewire"]
 # Desktop notifications through the freedesktop notification service.
@@ -46,14 +46,14 @@ futures = "0.3"
 notify-rust = { workspace = true, optional = true }
 ovvc-audio = { path = "../ovvc-audio" }
 ovvc-client = { path = "../ovvc-client" }
-ovvc-config.workspace = true
-ovvc-control.workspace = true
-ovvc-core.workspace = true
-ovvc-crypto.workspace = true
-ovvc-ipc.workspace = true
-ovvc-media.workspace = true
-ovvc-nat.workspace = true
-ovvc-net.workspace = true
+ovvc-config = { path = "../../../ovvc-utils/crates/ovvc-config" }
+ovvc-control = { path = "../../../ovvc-utils/crates/ovvc-control" }
+ovvc-core = { path = "../../../ovvc-utils/crates/ovvc-core" }
+ovvc-crypto = { path = "../../../ovvc-utils/crates/ovvc-crypto" }
+ovvc-ipc = { path = "../../../ovvc-utils/crates/ovvc-ipc" }
+ovvc-media = { path = "../../../ovvc-utils/crates/ovvc-media" }
+ovvc-nat = { path = "../../../ovvc-utils/crates/ovvc-nat" }
+ovvc-net = { path = "../../../ovvc-utils/crates/ovvc-net" }
 ovvc-plugin = { path = "../ovvc-plugin" }
 ovvc-rtc = { path = "../ovvc-rtc" }
 ovvc-video = { path = "../ovvc-video" }
@@ -75,5 +75,5 @@ libc.workspace = true
 egui.workspace = true
 libc.workspace = true
 ovvc-gui = { path = "../ovvc-gui", default-features = false, features = ["ui"] }
-ovvc-remote.workspace = true
+ovvc-remote = { path = "../../../ovvc-utils/crates/ovvc-remote" }
 tempfile.workspace = true

@@ -8,10 +8,13 @@
 
 use egui::Align;
 use ovvc_control::PresenceStatus;
+use ovvc_core::AuthorId;
+use ovvc_ipc::{FriendEntry, FriendState};
 
 use crate::metrics as m;
-use crate::state::{Action, AppState};
+use crate::state::{Action, AppState, FriendsSection};
 use crate::theme;
+use crate::widgets::option_button;
 
 /// The registry entry for the last refused direct call. The bar shows the
 /// stable code and title; the raw daemon message stays out of the frame.
@@ -123,7 +126,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .size(m::TYPE_MICRO)
                     .color(if state.connected { t.green } else { t.red }),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                 let peers = state.online_peers();
                 ui.label(
                     egui::RichText::new(if peers == 1 {
@@ -134,7 +137,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                 ui.label(
                     egui::RichText::new("dms")
                         .size(m::TYPE_MICRO)
@@ -146,7 +149,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if state.dm.call_channel.is_none()
                     && let Some(code) = dm_call_code(state)
                 {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                     ui.label(
                         egui::RichText::new(format!("{} {}", code.id, code.title))
                             .size(m::TYPE_MICRO)
@@ -155,7 +158,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .on_hover_text("Diagnostics has the log");
                 }
                 if let Some(conversation) = &selected {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.faint));
+                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
                     ui.label(
                         egui::RichText::new(&conversation.peer.display_name)
                             .size(m::TYPE_MICRO)
@@ -353,40 +356,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             });
     }
 
+    let selected_peer = selected
+        .as_ref()
+        .map(|conversation| conversation.peer.author);
     egui::Panel::left("dm-conversations")
         .exact_size(220.0)
         .resizable(false)
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("conversations")
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
-            );
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for conversation in &state.dm.conversations {
-                        let guild_id = conversation.guild.id;
-                        let is_selected = state.dm.selected == Some(guild_id);
-                        let unread = state.dm.unread.get(&guild_id).copied().unwrap_or(0);
-                        let mut label = format!("* {}", conversation.peer.display_name);
-                        if unread > 0 {
-                            label.push_str(&format!(" [{unread}]"));
-                        }
-                        let mut button = egui::Button::new(
-                            egui::RichText::new(label)
-                                .size(m::TYPE_LABEL)
-                                .color(if is_selected { t.select_fg } else { t.text }),
-                        )
-                        .frame(false);
-                        if is_selected {
-                            button = button.fill(t.select_bg);
-                        }
-                        if ui.add_sized([ui.available_width(), 22.0], button).clicked() {
-                            actions.push(Action::SelectDm { guild_id });
-                        }
-                    }
-                });
+            draw_friends_rail(ui, state, actions, selected_peer, &t);
         });
 
     egui::Panel::right("dm-profile")
@@ -395,8 +372,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new("profile")
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
+                    .size(m::TYPE_MICRO)
+                    .strong()
+                    .color(t.accent),
             );
             if let Some(conversation) = &selected {
                 crate::ui::avatar_tile(
@@ -438,6 +416,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
 
     egui::CentralPanel::default().show(ui, |ui| {
         let Some(conversation) = &selected else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.label(
+                    egui::RichText::new("select a friend or conversation")
+                        .size(m::TYPE_BODY_READ)
+                        .color(t.muted),
+                );
+                ui.label(
+                    egui::RichText::new("accepted friends open a direct message from the rail")
+                        .size(m::TYPE_SMALL)
+                        .color(t.muted),
+                );
+            });
             return;
         };
         let guild_id = conversation.guild.id;
@@ -542,6 +533,498 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     });
 }
 
+/// Draw the Friends/DM rail: the section tabs, the filtered friend rows, the
+/// conversation list and the add-from-commune candidates.
+///
+/// The rail reads `state.friends` and `state.dm.conversations`; it never keeps
+/// a second relationship list. Every action is one of the existing friend or
+/// DM [`Action`]s, so a write still goes through the same daemon op.
+fn draw_friends_rail(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
+    selected_peer: Option<AuthorId>,
+    t: &theme::Palette,
+) {
+    ui.label(
+        egui::RichText::new("friends")
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
+    );
+    let current = state.dm.friends_section;
+    let mut chosen = current;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for section in FriendsSection::ALL {
+            if option_button(
+                ui,
+                section.label(),
+                &section.accessible(),
+                section == current,
+                t,
+            )
+            .clicked()
+            {
+                chosen = section;
+            }
+        }
+    });
+    if chosen != current {
+        state.dm.friends_section = chosen;
+    }
+    ui.separator();
+
+    let section = state.dm.friends_section;
+    let rows = state.friends_in_section(section);
+    egui::ScrollArea::vertical()
+        .id_salt("friends-rail")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if rows.is_empty() {
+                ui.label(
+                    egui::RichText::new(empty_section_line(section))
+                        .size(m::TYPE_SMALL)
+                        .color(t.muted),
+                );
+            }
+            for entry in &rows {
+                draw_friend_row(ui, state, entry, selected_peer, actions, t);
+            }
+            if section == FriendsSection::All {
+                draw_conversations(ui, state, actions, t);
+                draw_add_from_commune(ui, state, actions, t);
+            }
+        });
+}
+
+/// The sentence under a tab that has no rows. It names what could appear
+/// there instead of leaving a blank panel.
+fn empty_section_line(section: FriendsSection) -> &'static str {
+    match section {
+        FriendsSection::All => "no friends yet. requests and accepted friendships appear here.",
+        FriendsSection::Online => "no friends are online right now.",
+        FriendsSection::Pending => "no pending requests.",
+        FriendsSection::Blocked => "no blocked users.",
+    }
+}
+
+/// One relationship row. Accepted friends are clickable and open their direct
+/// conversation; the other states show the action that can settle them.
+fn draw_friend_row(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    entry: &FriendEntry,
+    selected_peer: Option<AuthorId>,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    let name = state.display_name(entry.author);
+    let context = state.selected_guild;
+    let shared = context.is_some_and(|_| {
+        state
+            .members
+            .iter()
+            .any(|member| member.author == entry.author)
+    });
+    let context_reason = if shared {
+        "send this relationship through the selected commune"
+    } else {
+        "select a commune you both belong to first"
+    };
+
+    if entry.state != FriendState::Friends {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&name).size(m::TYPE_LABEL).color(t.text));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(entry.state.label())
+                        .size(m::TYPE_MICRO)
+                        .color(match entry.state {
+                            FriendState::Friends => t.accent,
+                            FriendState::Incoming | FriendState::Outgoing => t.bright,
+                            FriendState::Blocked => t.faint,
+                            FriendState::None => t.faint,
+                        }),
+                );
+            });
+        });
+    }
+
+    match entry.state {
+        FriendState::Friends => {
+            let status = state.presence_for(entry.author);
+            let presence = friend_presence_line(state, entry.author, status);
+            let is_selected = selected_peer == Some(entry.author);
+            let label = format!("{name}\n{presence}");
+            let mut button = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(m::TYPE_SMALL)
+                    .color(if is_selected { t.select_fg } else { t.text }),
+            )
+            .frame(false);
+            if is_selected {
+                button = button.fill(t.select_bg);
+            }
+            let enabled = is_selected || conversation_for(state, entry.author).is_some() || shared;
+            let response = ui.add_enabled(enabled, button);
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::accesskit::Role::Button);
+                node.set_label(format!("{name}, {presence}"));
+                node.set_description(if is_selected {
+                    "current direct conversation".to_string()
+                } else {
+                    format!("open direct message with {name}")
+                });
+                if !enabled {
+                    node.set_disabled();
+                }
+            });
+            let response = response.on_hover_text(if enabled {
+                format!("open the direct message with {name}")
+            } else {
+                "open a commune you both share first".to_string()
+            });
+            if response.clicked()
+                && let Some(action) = open_friend_action(state, entry.author)
+            {
+                actions.push(action);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if rail_action(
+                    ui,
+                    "remove",
+                    &format!("remove {name} from friends"),
+                    shared,
+                    context_reason,
+                    t,
+                ) && let Some(guild_id) = context
+                {
+                    actions.push(Action::RespondFriendRequest {
+                        guild_id,
+                        peer: entry.author,
+                        accepted: false,
+                    });
+                }
+                if rail_action(
+                    ui,
+                    "block",
+                    &format!("block {name}"),
+                    true,
+                    "block this person locally",
+                    t,
+                ) {
+                    actions.push(Action::SetPeerBlocked {
+                        peer: entry.author,
+                        blocked: true,
+                    });
+                }
+            });
+        }
+        FriendState::Incoming => {
+            ui.label(
+                egui::RichText::new("incoming request")
+                    .size(m::TYPE_MICRO)
+                    .color(t.bright),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if rail_action(
+                    ui,
+                    "accept",
+                    &format!("accept friend request from {name}"),
+                    shared,
+                    context_reason,
+                    t,
+                ) && let Some(guild_id) = context
+                {
+                    actions.push(Action::RespondFriendRequest {
+                        guild_id,
+                        peer: entry.author,
+                        accepted: true,
+                    });
+                }
+                if rail_action(
+                    ui,
+                    "decline",
+                    &format!("decline friend request from {name}"),
+                    shared,
+                    context_reason,
+                    t,
+                ) && let Some(guild_id) = context
+                {
+                    actions.push(Action::RespondFriendRequest {
+                        guild_id,
+                        peer: entry.author,
+                        accepted: false,
+                    });
+                }
+            });
+        }
+        FriendState::Outgoing => {
+            ui.label(
+                egui::RichText::new("pending request")
+                    .size(m::TYPE_MICRO)
+                    .color(t.bright),
+            );
+            if rail_action(
+                ui,
+                "cancel",
+                &format!("cancel friend request to {name}"),
+                shared,
+                context_reason,
+                t,
+            ) && let Some(guild_id) = context
+            {
+                actions.push(Action::RespondFriendRequest {
+                    guild_id,
+                    peer: entry.author,
+                    accepted: false,
+                });
+            }
+        }
+        FriendState::Blocked => {
+            ui.label(
+                egui::RichText::new("blocked locally")
+                    .size(m::TYPE_MICRO)
+                    .color(t.muted),
+            );
+            if rail_action(
+                ui,
+                "unblock",
+                &format!("unblock {name}"),
+                true,
+                "remove the local block",
+                t,
+            ) {
+                actions.push(Action::SetPeerBlocked {
+                    peer: entry.author,
+                    blocked: false,
+                });
+            }
+        }
+        FriendState::None => {}
+    }
+    ui.add_space(2.0);
+}
+
+/// The direct conversation that already exists for `author`, if any.
+fn conversation_for(state: &AppState, author: AuthorId) -> Option<ovvc_core::GuildId> {
+    state
+        .dm
+        .conversations
+        .iter()
+        .find(|conversation| conversation.peer.author == author)
+        .map(|conversation| conversation.guild.id)
+}
+
+/// Select an existing conversation, or ask the daemon to open one. The context
+/// is the selected share; without one the row is disabled rather than sending a
+/// write the backend cannot place.
+fn open_friend_action(state: &AppState, author: AuthorId) -> Option<Action> {
+    if let Some(guild_id) = conversation_for(state, author) {
+        return Some(Action::SelectDm { guild_id });
+    }
+    state
+        .selected_guild
+        .map(|context| Action::OpenDirectMessage {
+            context,
+            peer: author,
+        })
+}
+
+/// Presence and last-seen for a friend row.
+///
+/// Presence comes from the same map the member panel uses. Last-seen only
+/// exists for a member of the selected guild's control roster; when the roster
+/// has no entry the row says `unavailable` instead of showing a made-up time.
+fn friend_presence_line(state: &AppState, author: AuthorId, status: PresenceStatus) -> String {
+    if status == PresenceStatus::Online {
+        return presence_line(status).to_string();
+    }
+    match state.last_seen_for(author) {
+        Some(last_seen_ms) => {
+            let seconds = last_seen_ms / 1_000;
+            format!(
+                "{}, last seen {} {}",
+                presence_line(status),
+                ovvc_frontend::format_date(seconds),
+                crate::ui::format_time(seconds)
+            )
+        }
+        None => format!("{}, last seen unavailable", presence_line(status)),
+    }
+}
+
+/// The existing conversation list, badged and highlighted the same way the
+/// page did before the friends rail was added.
+fn draw_conversations(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("conversations")
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
+    );
+    if state.dm.conversations.is_empty() {
+        ui.label(
+            egui::RichText::new("no direct conversations yet.")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        );
+        return;
+    }
+    for conversation in &state.dm.conversations {
+        let guild_id = conversation.guild.id;
+        let is_selected = state.dm.selected == Some(guild_id);
+        let unread = state.dm.unread.get(&guild_id).copied().unwrap_or(0);
+        let name = state.dm_name(conversation);
+        let mut label = format!("* {name}");
+        if unread > 0 {
+            label.push_str(&format!(" [{unread}]"));
+        }
+        let mut button = egui::Button::new(
+            egui::RichText::new(label)
+                .size(m::TYPE_LABEL)
+                .color(if is_selected { t.select_fg } else { t.text }),
+        )
+        .frame(false);
+        if is_selected {
+            button = button.fill(t.select_bg);
+        }
+        let response = ui.add_sized([ui.available_width(), 22.0], button);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_role(egui::accesskit::Role::Button);
+            node.set_label(format!("open conversation with {name}"));
+            if is_selected {
+                node.set_description("current conversation");
+            }
+        });
+        if response.clicked() {
+            actions.push(Action::SelectDm { guild_id });
+        }
+    }
+}
+
+/// Add-from-commune lives here because the profile surface never had a friend
+/// action; a profile is still the place to open the DM, not to write a
+/// relationship. The candidates are the selected commune's current members,
+/// not a fabricated search index.
+fn draw_add_from_commune(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    actions: &mut Vec<Action>,
+    t: &theme::Palette,
+) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(
+        egui::RichText::new("add from this commune")
+            .size(m::TYPE_MICRO)
+            .strong()
+            .color(t.accent),
+    );
+    let Some(guild_id) = state.selected_guild else {
+        ui.label(
+            egui::RichText::new(
+                "select a commune first; a request must travel through one you share",
+            )
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
+        );
+        return;
+    };
+    if state.is_direct_guild(guild_id) {
+        ui.label(
+            egui::RichText::new("open a commune to add one of its members")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        );
+        return;
+    }
+    let mut candidates = Vec::new();
+    for member in &state.members {
+        if state.is_self(member.author) {
+            continue;
+        }
+        if state
+            .friends
+            .iter()
+            .any(|entry| entry.author == member.author)
+        {
+            continue;
+        }
+        candidates.push(member.author);
+        if candidates.len() == 4 {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        ui.label(
+            egui::RichText::new("every current member is already a friend, request or block")
+                .size(m::TYPE_SMALL)
+                .color(t.muted),
+        );
+        return;
+    }
+    for author in candidates {
+        let name = state.display_name(author);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new(&name).size(m::TYPE_SMALL).color(t.text));
+            if rail_action(
+                ui,
+                "add friend",
+                &format!("add friend {name}"),
+                true,
+                "send a friend request",
+                t,
+            ) {
+                actions.push(Action::SendFriendRequest {
+                    guild_id,
+                    peer: author,
+                });
+            }
+        });
+    }
+}
+
+/// A compact `[ label ]` action in the rail with an explicit AccessKit name and
+/// the reason when it is refused.
+fn rail_action(
+    ui: &mut egui::Ui,
+    label: &str,
+    accessible: &str,
+    enabled: bool,
+    reason: &str,
+    t: &theme::Palette,
+) -> bool {
+    let text = format!("[ {label} ]");
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            egui::RichText::new(text)
+                .size(m::TYPE_MICRO)
+                .color(if enabled { t.bright } else { t.faint }),
+        ),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(accessible);
+        node.set_description(reason);
+        if !enabled {
+            node.set_disabled();
+        }
+    });
+    response.on_hover_text(reason).clicked()
+}
+
 fn draw_dm_hits(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -561,7 +1044,7 @@ fn draw_dm_hits(
                 ui.label(
                     egui::RichText::new("-- searching --")
                         .size(m::TYPE_SMALL)
-                        .color(t.faint),
+                        .color(t.muted),
                 );
                 return;
             }

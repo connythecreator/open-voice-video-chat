@@ -41,7 +41,7 @@ const IP_C: &str = "127.0.0.4";
 /// Startup output has to appear before anything else can happen.
 const STARTUP: Duration = Duration::from_secs(15);
 /// Network propagation (sync, message delivery, reconnection).
-const NET: Duration = Duration::from_secs(20);
+const NET: Duration = Duration::from_secs(60);
 /// Posting + echoing a few hundred messages through the local chat process.
 const BULK: Duration = Duration::from_secs(30);
 

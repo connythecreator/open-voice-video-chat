@@ -5,14 +5,93 @@ All notable changes to ovvc are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The project is pre-1.0, so a minor
 version may change a wire format and refuse an older peer at the boundary.
 
-## [0.5.0-alpha.1] - Unreleased
+## [Unreleased]
 
-The first tester drop for the v0.1 feature line. No tag or published artifact
-exists yet. This is an alpha: design-review controls and planned-only settings
-sections are compiled out of a default build, and the interface copy is
-user-facing rather than developer-facing. Linux is the supported platform;
-Windows now compiles a native WASAPI audio backend but its runtime is still
-unproven end to end. The unproven paths below still apply.
+### Added
+
+* **Master and per-user volume.** A call now honours a persisted
+  `audio.output_volume_percent` (0–200%, default 100) on every mixed frame, and
+  right-clicking a member in the roster sets that member's own gain (0–200%)
+  in the mix. The wire version now tracks the build: `IPC_PROTOCOL` is `0.5`
+  and `IPC_VERSION` is `5`, appending `Op::SetOutputVolume` and
+  `Op::SetUserVolume` behind the existing `voice-audio` capability, and
+  fencing every 11.x peer at the handshake.
+* **Mic test.** While in a call, the voice settings loop the microphone back
+  through the speaker; the network path stays silent and remote playback is
+  suppressed for the duration, so the user hears only their own mic.
+* **Voice input modes and sensitivity.** The microphone can send every frame
+  (`open`), only while F8 is held (`ptt`), or only while the speaking detector
+  hears voice (`voice`). Sensitivity moves the voice-activity threshold, and
+  the settings are stored in `voice-input.json` so a restart keeps them.
+  `Op::GetVoiceInput` and `Op::SetVoiceInput` are appended behind the new
+  `voice-input` capability.
+* **Capture processing.** The engine can zero frames below the voice-activity
+  threshold (noise gate) and smooth a gain toward a target level (automatic
+  gain). Both are real per-frame processing with no steady-state allocation,
+  and both are switches in the voice settings.
+* **Streamer mode.** A privacy switch hides invite addresses, invite codes and
+  the local author id while the window is shared, persists the choice beside
+  the other presentation preferences, and marks the top bar while it is on.
+* **Camera tuning.** The camera settings ask the driver for an even width,
+  height and frame rate (480p/720p/1080p at 15/30/60 fps). V4L2 applies the
+  format and interval; Media Foundation requests the media type. Both report
+  the mode the driver actually chose, and a change restarts only the camera
+  capture.
+* **Echo cancellation.** A sparse normalised-LMS filter subtracts the speaker
+  echo from the captured frame before Opus, using the rendered playback as its
+  reference. Adaptation pauses on frame-level double talk. It is a real filter,
+  not a toggle that only changes a setting.
+* **Hardware encoder selection.** Video options gained a hardware-acceleration
+  switch. The daemon tries a VP9 VAAPI or QSV encoder first and falls back to
+  software `libvpx-vp9`; `Op::GetVideoStatus` reports the encoder and mode that
+  actually ran.
+* **Screen-share audio.** While sharing the screen, the daemon can open the
+  default sink's PulseAudio/PipeWire monitor, decode it to 48 kHz mono and sum
+  it into the outgoing opus stream. The `screen-audio` capability is advertised
+  only where the path exists, and a missing monitor fails without stopping the
+  call.
+* **Persisted video options.** Camera, screen, encoder and share-audio choices
+  now live in `video-options.json`, seeded from `[video]` on first start.
+* **Push-to-mute.** F9 silences the microphone while held. It is local device
+  state, never the published mute flag, and releasing it restores the active
+  input mode. The key can be switched off in voice settings.
+* **Bitrate ceiling.** A video cap of auto, 1, 2 or 4 Mbps passes `-b:v`,
+  `-maxrate` and a two-second `-bufsize` to the encoder; auto keeps the
+  constant-quality path.
+* **Priority speaker.** While the local detector hears voice, remote playback
+  is ducked to 35% with a short release, so the local talker is easier to hear.
+* **Fullscreen share.** A shared screen opens over the whole window, with an
+  exit control and Escape. The viewer picks the local share first, then any
+  member currently sharing.
+
+### Changed
+
+* **Speaking indicator.** The call stage marks the active speaker with a
+  vertical spectrum drawn from the base of the participant card instead of the
+  `[spk]` text marker and a solid green tile fill. The bars scale with the
+  call's level and are clipped to the card.
+* **Type scale, contrast and spacing.** Body and description text now never
+  falls below 12 px, setting labels are 14 px, section headers are 12 px bold
+  accent, descriptions use the muted colour instead of the faint one, and the
+  settings gutter and label-to-description gaps sit on the 8 px grid. The
+  OpenPencil source, `ovvc-design/UI-RULES.md` and the GUI read the same rules.
+* **Dependency and repository hygiene.** The public repository now runs the
+  branch, review and security automation described in
+  [`docs/BRANCHING.md`](docs/BRANCHING.md), with protected `main`, semantic
+  pull-request titles, CodeQL, dependency review, a RustSec audit, OpenSSF
+  Scorecard, Dependabot and issue forms. `postcard` no longer enables its
+  `heapless` backend, the IRC gateway loads TLS material through
+  `rustls-pki-types`, and the upstream advisories accepted for this line are
+  recorded in `.cargo/audit.toml`.
+
+## [0.5.0-alpha.1] - 2026-12-12
+
+The first tester drop for the v0.1 feature line. This is an alpha:
+design-review controls and planned-only settings sections are compiled out of a
+default build, and the interface copy is user-facing rather than
+developer-facing. Linux is the supported platform; Windows now compiles a
+native WASAPI audio backend but its runtime is still unproven end to end. The
+unproven paths below still apply.
 
 ### Added
 
