@@ -76,7 +76,7 @@ rules see it, and many firewalls have an explicit `allow in on lo` rule. A
 loopback test therefore proves the daemon and the protocol work, but it says
 nothing about whether a second machine can dial in.
 
-A LAN test dials the interface address (for example `192.168.1.x` or the
+A LAN test dials the interface address (for example `192.0.2.x` or the
 Tailscale address) and is subject to the INPUT rules on the receiving host. The
 firewall check asks about exactly that: inbound TCP on the interface the daemon
 will listen on. Check the receiving machine, not the dialing one.

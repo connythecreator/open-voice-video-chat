@@ -1581,6 +1581,24 @@ impl Client {
         Ok(self.store().search(guild_id, query, limit)?)
     }
 
+    /// Search and report whether the walk stopped before the oldest event.
+    pub fn search_page(&self, guild_id: GuildId, query: &str, limit: usize) -> Result<SearchPage> {
+        Ok(self.store().search_page(guild_id, query, limit)?)
+    }
+
+    /// Search with an explicit scan budget, reporting a partial result.
+    pub fn search_page_with_scan(
+        &self,
+        guild_id: GuildId,
+        query: &str,
+        limit: usize,
+        scan_events: usize,
+    ) -> Result<SearchPage> {
+        Ok(self
+            .store()
+            .search_page_with_scan(guild_id, query, limit, scan_events)?)
+    }
+
     // --- invites ---------------------------------------------------------
 
     /// Create a signed invite for a guild.

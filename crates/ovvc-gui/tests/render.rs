@@ -1860,7 +1860,7 @@ fn the_direct_message_state_and_window_render() {
     let ctx = context();
     let dm = GuildMeta {
         id: GuildId([6; 32]),
-        name: "ada, conleth".to_string(),
+        name: "ada, grace".to_string(),
         founder: me().author_id(),
         created_at: 1_700_000_100,
     };
@@ -3041,7 +3041,7 @@ fn diagnostics_state() -> AppState {
 fn dm_state() -> AppState {
     let dm = GuildMeta {
         id: GuildId([6; 32]),
-        name: "ada, conleth".to_string(),
+        name: "ada, grace".to_string(),
         founder: me().author_id(),
         created_at: 1_700_000_100,
     };
@@ -4500,7 +4500,7 @@ fn the_commune_has_a_dms_entry_and_no_dm_rows() {
     let peer = other().author_id();
     let dm_guild = GuildMeta {
         id: GuildId([6; 32]),
-        name: "ada, conleth".to_string(),
+        name: "ada, grace".to_string(),
         founder: peer,
         created_at: 1_700_000_100,
     };
@@ -4537,7 +4537,7 @@ fn dm_window_state() -> AppState {
     let mut state = dm_state();
     let grace_guild = GuildMeta {
         id: GuildId([8; 32]),
-        name: "grace, conleth".to_string(),
+        name: "grace, ada".to_string(),
         founder: third().author_id(),
         created_at: 1_700_000_100,
     };
@@ -4613,7 +4613,7 @@ fn friends_rail_state() -> AppState {
 
     let dm = GuildMeta {
         id: GuildId([6; 32]),
-        name: "ada, conleth".to_string(),
+        name: "ada, grace".to_string(),
         founder: me().author_id(),
         created_at: 1_700_000_100,
     };

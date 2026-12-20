@@ -1037,6 +1037,13 @@ fn draw_dm_hits(
             .size(m::TYPE_SMALL)
             .color(t.muted),
     );
+    if state.dm.search_more {
+        ui.label(
+            egui::RichText::new("older messages were not searched")
+                .size(m::TYPE_MICRO)
+                .color(t.muted),
+        );
+    }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {

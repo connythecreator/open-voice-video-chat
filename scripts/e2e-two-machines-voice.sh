@@ -10,7 +10,7 @@
 #
 # Environment:
 #   B_HOST   ssh destination, required
-#   A_IP     A's LAN address, required (for example 192.168.1.5)
+#   A_IP     A's LAN address, required (for example 192.0.2.5)
 #   PORT     A's listen port, default 41000
 #   HOLD_SECS how long to keep the call up, default 20
 #   OVVC_BIN local release binary, default target/release/ovvc-cli

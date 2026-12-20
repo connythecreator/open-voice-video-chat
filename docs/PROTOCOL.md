@@ -19,9 +19,9 @@ refused at the boundary instead of being misread.
 | --- | --- | --- |
 | Event log | 2, with version 1 readable forever | `EVENT_VERSION` |
 | Invite | `1.0.0` (release-aligned string), with u8 versions 1–3 decodable | `INVITE_VERSION` |
-| Guild sync protocol | `/ovvc/5`, with `/ovvc/4` refused at the handshake | `PROTOCOL` |
+| Guild sync protocol | `/ovvc/6`, with `/ovvc/5` refused at the handshake | `PROTOCOL` |
 | Control plane | 11 | `CONTROL_VERSION` |
-| Local IPC | 0.5, flat counter 5 | `IPC_PROTOCOL`, `IPC_VERSION` |
+| Local IPC | 0.5, flat counter 6 | `IPC_PROTOCOL`, `IPC_VERSION` |
 | Guild policy | 2 | `POLICY_VERSION` |
 | Configuration file | 2 | `CONFIG_VERSION` |
 | Media packet | 1 | `MEDIA_VERSION` |
@@ -214,9 +214,9 @@ SignedEvent {
 ## 2. Peer sync and forwarding
 
 `ovvc-net` uses libp2p. The transport is TCP with Noise and Yamux, and the
-request-response behaviour carries the sync exchange on protocol `/ovvc/5`
+request-response behaviour carries the sync exchange on protocol `/ovvc/6`
 (`PROTOCOL`). Kademlia uses `/ovvc/kad/1` and identify uses `/ovvc/identify/1`.
-A peer that speaks only `/ovvc/4` (`PROTOCOL_LEGACY`) is refused, and the
+A peer that speaks only `/ovvc/5` (`PROTOCOL_LEGACY`) is refused, and the
 diagnostic names both versions so an operator knows to upgrade both ends.
 
 Version 5 adds one optional response variant, `Compressed { algorithm,
@@ -228,7 +228,7 @@ the threshold and actually shrinks. The signed event bodies inside are
 untouched and verify exactly as before. A corrupt frame is refused with a
 diagnostic, and a nested wrapper is refused. Because the wrapper is a new
 variant, an older peer would misdecode it, so the major version moves and an
-`/ovvc/4` peer is refused at negotiation instead.
+`/ovvc/5` peer is refused at negotiation instead.
 
 The opt-in profile that uses this variant — its measured byte table, media caps
 and coalescing rules — is [LOW-BANDWIDTH.md](LOW-BANDWIDTH.md). Low-bandwidth
@@ -435,7 +435,7 @@ another user on the same host cannot attach.
   `PutBlob` carries a whole attachment in one frame, so neither end needs a
   chunked upload protocol.
 * **Compatibility.** The 0.5 line sets `IPC_PROTOCOL` to the build's
-  `major.minor`, so this tree is 0.5 with a flat `IPC_VERSION` counter of 5.
+  `major.minor`, so this tree is 0.5 with a flat `IPC_VERSION` counter of 6.
   Compatibility is decided on the major number alone, so matching majors keep
   talking when only additive frames changed. A postcard-incompatible shape
   change bumps the major number. The reset fences every 11.x peer at the

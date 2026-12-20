@@ -191,7 +191,7 @@ impl World {
             my_profile: (
                 "writes small tools and reads logs".to_string(),
                 "they/them".to_string(),
-                vec!["https://example.com/conleth".to_string()],
+                vec!["https://example.com/member".to_string()],
             ),
         }
     }
@@ -2200,7 +2200,7 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
     for needle in [
         "Conleth (you)",
         "writes small tools and reads logs",
-        "https://example.com/conleth",
+        "https://example.com/member",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(needle)),

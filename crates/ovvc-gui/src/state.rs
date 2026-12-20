@@ -1486,6 +1486,9 @@ pub struct DmWindowState {
     pub searching: bool,
     pub searched_query: Option<String>,
     pub search_hits: Vec<SearchHit>,
+    /// The scan reached its bound before the oldest event, so older matches
+    /// may exist. The results view says so rather than implying none.
+    pub search_more: bool,
     /// A hit the page asked to open, scrolled to once the transcript draws.
     pub jump_to: Option<EventId>,
     /// The one-to-one call started from the page, kept apart from the
@@ -2425,6 +2428,9 @@ pub struct AppState {
     /// replace the transcript with "no matches" before Enter is pressed.
     pub searched_query: Option<String>,
     pub search_hits: Vec<SearchHit>,
+    /// The scan reached its bound before the oldest event, so older matches
+    /// may exist. The results view says so rather than implying none.
+    pub search_more: bool,
 
     /// Files read from disk and attached to the next message this composer
     /// sends. The bytes stay here until the daemon has stored them.
@@ -4149,11 +4155,25 @@ impl AppState {
             (RequestTag::Search(_), Reply::Search(hits)) => {
                 self.searching = false;
                 self.search_hits = hits;
+                self.search_more = false;
+            }
+            (RequestTag::Search(_), Reply::SearchPage { hits, more }) => {
+                self.searching = false;
+                self.search_hits = hits;
+                self.search_more = more;
             }
             (RequestTag::DmSearch { guild_id }, Reply::Search(hits)) => {
                 if self.dm.selected == Some(guild_id) {
                     self.dm.searching = false;
                     self.dm.search_hits = hits;
+                    self.dm.search_more = false;
+                }
+            }
+            (RequestTag::DmSearch { guild_id }, Reply::SearchPage { hits, more }) => {
+                if self.dm.selected == Some(guild_id) {
+                    self.dm.searching = false;
+                    self.dm.search_hits = hits;
+                    self.dm.search_more = more;
                 }
             }
             (
@@ -5492,6 +5512,7 @@ impl AppState {
         self.editing = None;
         self.search_query.clear();
         self.search_hits.clear();
+        self.search_more = false;
         self.staged_attachments.clear();
         self.pending_attachments.clear();
         if let Some(channel) = channel {
@@ -5508,6 +5529,7 @@ impl AppState {
         self.search_query.clear();
         self.searched_query = None;
         self.search_hits.clear();
+        self.search_more = false;
         self.searching = false;
     }
 
@@ -7084,7 +7106,7 @@ mod tests {
     fn dm_guild() -> GuildMeta {
         GuildMeta {
             id: GuildId([6; 32]),
-            name: "ada, conleth".to_string(),
+            name: "ada, grace".to_string(),
             founder: identity().author_id(),
             created_at: 2,
         }
@@ -7886,7 +7908,7 @@ mod tests {
         state.dm_opening = Some(peer);
         let dm_guild = GuildMeta {
             id: GuildId([2; 32]),
-            name: "ada, conleth".to_string(),
+            name: "ada, grace".to_string(),
             founder: peer,
             created_at: 1,
         };
@@ -8065,7 +8087,7 @@ mod tests {
         state.dm.conversations.push(DirectConversation {
             guild: GuildMeta {
                 id: dm_guild,
-                name: "ada, conleth".to_string(),
+                name: "ada, grace".to_string(),
                 founder: peer,
                 created_at: 0,
             },
@@ -8181,7 +8203,7 @@ mod tests {
         }];
         let dm_guild = GuildMeta {
             id: GuildId([2; 32]),
-            name: "ada, conleth".to_string(),
+            name: "ada, grace".to_string(),
             founder: peer,
             created_at: 1,
         };
@@ -8203,7 +8225,7 @@ mod tests {
         let peer = identity().author_id();
         let dm_guild = GuildMeta {
             id: GuildId([2; 32]),
-            name: "ada, conleth".to_string(),
+            name: "ada, grace".to_string(),
             founder: peer,
             created_at: 1,
         };

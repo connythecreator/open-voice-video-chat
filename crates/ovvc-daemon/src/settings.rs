@@ -4,7 +4,6 @@
 //! answer, and a restart does not silently re-enable a mute. The filtering
 //! decision is a pure function so it can be tested without a clock.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use ovvc_core::NotificationSettings;
@@ -19,18 +18,13 @@ pub fn settings_path(data_dir: &Path) -> PathBuf {
 /// Read the settings file, falling back to the defaults when it is missing or
 /// unreadable. A corrupt file must not stop the daemon from starting.
 pub fn load(data_dir: &Path) -> NotificationSettings {
-    fs::read(settings_path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::fsutil::load_json_or_default(&settings_path(data_dir))
 }
 
 /// Write the settings atomically: a crash mid-write leaves the old file intact
 /// rather than a half-written one that fails to parse.
 pub fn save(data_dir: &Path, settings: &NotificationSettings) -> std::io::Result<()> {
-    let path = settings_path(data_dir);
-    let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    crate::fsutil::write_atomic(&path, &bytes)
+    crate::fsutil::save_json(&settings_path(data_dir), settings)
 }
 
 /// Whether a message in `channel_id` should be swallowed entirely.
@@ -54,6 +48,7 @@ pub fn suppresses(
 mod tests {
     use super::*;
     use ovvc_core::QuietHours;
+    use std::fs;
 
     fn guild(seed: u8) -> GuildId {
         GuildId([seed; 32])

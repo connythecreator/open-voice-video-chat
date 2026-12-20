@@ -6,7 +6,6 @@
 //! Writing here rather than into `config.toml` keeps a settings click out of
 //! the user's configuration file, matching `audio-devices.json`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use ovvc_ipc::VoiceInputSettings;
@@ -21,9 +20,7 @@ pub fn path(data_dir: &Path) -> PathBuf {
 /// missing, unreadable or malformed. A corrupt file must not stop the daemon
 /// or a call from starting.
 pub fn load(data_dir: &Path) -> VoiceInputSettings {
-    fs::read(path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    crate::fsutil::load_json(&path(data_dir))
         .filter(|settings: &VoiceInputSettings| settings.validate().is_ok())
         .unwrap_or_default()
 }
@@ -33,8 +30,7 @@ pub fn save(data_dir: &Path, settings: &VoiceInputSettings) -> std::io::Result<(
     settings
         .validate()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    crate::fsutil::write_atomic(&path(data_dir), &bytes)
+    crate::fsutil::save_json(&path(data_dir), settings)
 }
 
 #[cfg(test)]

@@ -240,7 +240,7 @@ async fn daemon_serves_a_full_frontend_session() {
             })
             .await,
         |reply| match reply {
-            Reply::Search(hits) => Some(hits.clone()),
+            Reply::SearchPage { hits, .. } | Reply::Search(hits) => Some(hits.clone()),
             _ => None,
         },
     );

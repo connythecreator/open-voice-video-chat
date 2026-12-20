@@ -15,9 +15,9 @@
 #   PHASE=2 scripts/physical/run.sh     # Phase 2 only (fresh call, then restart)
 #
 # Environment:
-#   PC_IP        PC LAN address       (default 192.168.1.5)
+#   PC_IP        PC LAN address       (default 192.0.2.5)
 #   PORT         PC listen port       (default 45231)
-#   LAPTOP_HOST  ssh destination      (default conleth@192.168.1.126)
+#   LAPTOP_HOST  ssh destination      (default user@192.0.2.126)
 #   SSH_KEY      private key          (default ~/.ssh/id_crimson_veil)
 #   REMOTE_DIR   staged binaries      (default ~/ovvc-lan)
 #   GUILD        commune name         (default physical-voice)
@@ -34,11 +34,11 @@ DAEMON_BIN="${OVVC_DAEMON:-$ROOT/target/release/ovvc-daemon}"
 CLI_BIN="${OVVC_CLI:-$ROOT/target/release/ovvc-cli}"
 PROBE="${OVVC_PROBE:-$ROOT/target/release/ovvc-physical-probe}"
 
-PC_IP="${PC_IP:-192.168.1.5}"
+PC_IP="${PC_IP:-192.0.2.5}"
 PORT="${PORT:-45231}"
-LAPTOP_IP="${LAPTOP_IP:-192.168.1.126}"
+LAPTOP_IP="${LAPTOP_IP:-192.0.2.126}"
 LAPTOP_PORT="${LAPTOP_PORT:-45232}"
-LAPTOP_HOST="${LAPTOP_HOST:-conleth@192.168.1.126}"
+LAPTOP_HOST="${LAPTOP_HOST:-user@192.0.2.126}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_crimson_veil}"
 REMOTE_DIR="${REMOTE_DIR:-~/ovvc-lan}"
 GUILD="${GUILD:-physical-voice}"

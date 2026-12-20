@@ -35,7 +35,7 @@ mismatch fails the check. The gate runs it before tagging.
 
 | Constant | Meaning | Consumer | Repo |
 | --- | --- | --- | --- |
-| `PROTOCOL` | guild request-response protocol (`/ovvc/5`; `/ovvc/4` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` | `ovvc-utils` |
+| `PROTOCOL` | guild request-response protocol (`/ovvc/6`; `/ovvc/5` is refused at the handshake, `PROTOCOL_LEGACY`) | `ovvc-net` | `ovvc-utils` |
 | `KAD_PROTOCOL` | DHT protocol id | `ovvc-net` | `ovvc-utils` |
 | `IDENTIFY_PROTOCOL` | Identify protocol id | `ovvc-net` | `ovvc-utils` |
 | `ANNOUNCE_VERSION` | peer announcement format | `ovvc-net` | `ovvc-utils` |
@@ -60,16 +60,18 @@ mismatch fails the check. The gate runs it before tagging.
 `IPC_PROTOCOL`; the crate version moves independently of the wire.
 
 The low-bandwidth profile added `WireResponse::Compressed` at guild protocol
-`/ovvc/5`, so `/ovvc/4` is refused at the handshake. It is a transport wrapper
-around a response frame, not a change to the signed event body, so
-`EVENT_VERSION` and `SIGNATURE_ENVELOPE_VERSION` stay put. `IPC_PROTOCOL` 11.7
-appends `Op::SetLowBandwidth`; the daemon-only `low-bandwidth` capability keeps
-an older daemon from ever receiving it.
+`/ovvc/5`. Version 6 adds `WireRequest::ControlRelay`, so a member that is not
+directly connected to the author can still receive a signed broadcast control
+frame. The current protocol is `/ovvc/6`; `/ovvc/5` is refused at the
+handshake. Neither change touches the signed event body, so `EVENT_VERSION` and
+`SIGNATURE_ENVELOPE_VERSION` stay put. `IPC_PROTOCOL` 11.7 appends
+`Op::SetLowBandwidth`; the daemon-only `low-bandwidth` capability keeps an
+older daemon from ever receiving it.
 
 Custom emoji and stickers are additive event kinds (tags 46 and 47) behind the
 existing version-2 tag envelope, so `EVENT_VERSION` stays at 2. The 0.5 line
 sets `IPC_PROTOCOL` to the build's `major.minor` (0.5 here, with `IPC_VERSION`
-5), appends `Op::DeleteGuild`, `Op::EmojiList`, `Op::SetOutputVolume`,
+6), appends `Op::DeleteGuild`, `Op::EmojiList`, `Op::SetOutputVolume`,
 `Op::SetUserVolume` (the volume ops behind the existing `voice-audio`
 capability), `Op::GetVoiceInput` and `Op::SetVoiceInput` (behind the new
 `voice-input` capability), `Op::GetVideoStatus` (behind the existing
@@ -89,12 +91,12 @@ in `CHANGELOG.md`.
 ## Machine-readable pins
 
 ```pins
-PROTOCOL=/ovvc/5 ovvc-utils
+PROTOCOL=/ovvc/6 ovvc-utils
 KAD_PROTOCOL=/ovvc/kad/1 ovvc-utils
 IDENTIFY_PROTOCOL=/ovvc/identify/1 ovvc-utils
 ANNOUNCE_VERSION=1 ovvc-utils
 IPC_PROTOCOL=0.5 ovvc-utils
-IPC_VERSION=5 ovvc-utils
+IPC_VERSION=6 ovvc-utils
 CONTROL_VERSION=11 ovvc-utils
 EVENT_VERSION=2 ovvc-utils
 INVITE_VERSION=1.0.0 ovvc-utils

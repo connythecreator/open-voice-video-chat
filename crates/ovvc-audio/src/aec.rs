@@ -79,6 +79,15 @@ impl EchoCanceller {
     /// positive value means the filter removed energy. The caller can ignore
     /// it; it exists for tests and a future diagnostics row.
     pub fn process(&mut self, capture: &mut [i16]) -> f32 {
+        // The delay history covers `HISTORY` samples. A longer caller buffer
+        // cannot be indexed as one frame, so process it in aligned chunks.
+        if capture.len() > HISTORY {
+            let mut erle = 0.0;
+            for chunk in capture.chunks_mut(HISTORY) {
+                erle = self.process(chunk);
+            }
+            return erle;
+        }
         // A local talker louder than the far end is double talk. The echo path
         // always loses energy, so a microphone frame well above the reference
         // means the local voice dominates and adaptation must pause. This is a
@@ -242,5 +251,13 @@ mod tests {
         canceller.process(&mut capture);
         canceller.reset();
         assert_eq!(canceller.last_erle_db(), 0.0);
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_history_is_chunked() {
+        let mut canceller = EchoCanceller::new();
+        canceller.push_reference(&[1000i16; 960]);
+        let mut capture = vec![500i16; HISTORY + 512];
+        canceller.process(&mut capture);
     }
 }

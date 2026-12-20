@@ -5,7 +5,6 @@
 //! picker click out of the user's configuration file, and the atomic writer
 //! means a crash part-way through leaves the previous choice readable.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -44,17 +43,12 @@ impl Default for AudioDevices {
 /// missing, unreadable or malformed. A corrupt picker file must not stop the
 /// daemon from starting.
 pub fn load(data_dir: &Path) -> AudioDevices {
-    fs::read(devices_path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::fsutil::load_json_or_default(&devices_path(data_dir))
 }
 
 /// Write the runtime choice atomically.
 pub fn save(data_dir: &Path, devices: &AudioDevices) -> std::io::Result<()> {
-    let path = devices_path(data_dir);
-    let bytes = serde_json::to_vec_pretty(devices).map_err(std::io::Error::other)?;
-    crate::fsutil::write_atomic(&path, &bytes)
+    crate::fsutil::save_json(&devices_path(data_dir), devices)
 }
 
 /// Check a capture and playback name before anything is written.
@@ -80,6 +74,7 @@ pub fn validate(capture: &str, playback: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn the_default_is_the_system_device() {

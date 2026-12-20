@@ -13,7 +13,7 @@
 #   scripts/physical/stage.sh --no-build      # only copy the existing binaries
 #
 # Environment:
-#   LAPTOP_HOST  ssh destination   (default conleth@192.168.1.126)
+#   LAPTOP_HOST  ssh destination   (default user@192.0.2.126)
 #   SSH_KEY      private key       (default ~/.ssh/id_crimson_veil)
 #   REMOTE_DIR   staging directory (default ~/ovvc-lan)
 #
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-LAPTOP_HOST="${LAPTOP_HOST:-conleth@192.168.1.126}"
+LAPTOP_HOST="${LAPTOP_HOST:-user@192.0.2.126}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_crimson_veil}"
 REMOTE_DIR="${REMOTE_DIR:-~/ovvc-lan}"
 BUILD=1

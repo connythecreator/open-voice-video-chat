@@ -8,6 +8,27 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Read a JSON file, `None` when it is missing, unreadable or malformed.
+pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+/// Read a JSON file, falling back to the caller's default.
+pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    load_json(path).unwrap_or_default()
+}
+
+/// Write a value as JSON atomically.
+pub(crate) fn save_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
 /// Write `bytes` to `path` atomically.
 ///
 /// The data goes to a sibling temporary file, is flushed to disk, and is then

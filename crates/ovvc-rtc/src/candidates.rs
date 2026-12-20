@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn private_candidates_are_refused_when_lan_is_off() {
-        let candidate = "candidate:1 1 udp 1 192.168.1.2 5000 typ host";
+        let candidate = "candidate:1 1 udp 1 10.0.0.2 5000 typ host";
         let public_only = RtcConfig {
             allow_lan_candidates: false,
             ..RtcConfig::default()

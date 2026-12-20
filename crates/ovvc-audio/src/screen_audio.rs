@@ -146,16 +146,29 @@ fn read_worker(
     error: Arc<Mutex<Option<String>>>,
 ) {
     let mut buffer = vec![0u8; NOMINAL_FRAME * 2];
+    // A pipe read can end between the two bytes of one `i16`. Keep the high
+    // byte for the next read; dropping it swaps every following sample pair.
+    let mut pending: Option<u8> = None;
     while !stop.load(Ordering::Relaxed) {
         match stdout.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
                 if let Ok(mut queue) = samples.lock() {
-                    for pair in buffer[..read].as_chunks::<2>().0 {
+                    let chunk = &buffer[..read];
+                    let mut start = 0;
+                    if let Some(high) = pending.take()
+                        && let Some(&low) = chunk.first()
+                    {
+                        queue.push_back(i16::from_le_bytes([high, low]));
+                        start = 1;
+                    }
+                    let (pairs, remainder) = chunk[start..].as_chunks::<2>();
+                    for pair in pairs {
                         queue.push_back(i16::from_le_bytes(*pair));
                     }
+                    pending = remainder.first().copied();
                     // Keep the consumer near the live edge.
-                    let cap = NOMINAL_FRAME * QUEUE_FRAMES * 2;
+                    let cap = NOMINAL_FRAME * QUEUE_FRAMES;
                     while queue.len() > cap {
                         queue.pop_front();
                     }
@@ -302,5 +315,59 @@ mod tests {
         // 4-sample frames, 4-frame cap: the queue trims to 16 samples first.
         let frame = audio.next_frame(4).expect("a frame");
         assert_eq!(frame, vec![84, 85, 86, 87]);
+    }
+
+    struct Chunks {
+        chunks: Vec<Vec<u8>>,
+        next: usize,
+        offset: usize,
+    }
+
+    impl Read for Chunks {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                let Some(chunk) = self.chunks.get(self.next) else {
+                    return Ok(0);
+                };
+                if self.offset >= chunk.len() {
+                    self.next += 1;
+                    self.offset = 0;
+                    continue;
+                }
+                let remaining = &chunk[self.offset..];
+                let take = remaining.len().min(buffer.len());
+                buffer[..take].copy_from_slice(&remaining[..take]);
+                self.offset += take;
+                return Ok(take);
+            }
+        }
+    }
+
+    fn drain(chunks: Vec<Vec<u8>>) -> Vec<i16> {
+        let samples = Arc::new(Mutex::new(VecDeque::new()));
+        read_worker(
+            Chunks {
+                chunks,
+                next: 0,
+                offset: 0,
+            },
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&samples),
+            Arc::new(Mutex::new(None)),
+        );
+        samples.lock().unwrap().iter().copied().collect()
+    }
+
+    #[test]
+    fn an_odd_pipe_read_keeps_the_sample_alignment() {
+        // One complete sample and the first byte of the next, then the rest.
+        let samples = drain(vec![vec![0x01, 0x00, 0x02], vec![0x00, 0x03, 0x00]]);
+        assert_eq!(samples, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_reader_keeps_at_most_the_documented_frames() {
+        let samples = drain(vec![vec![0u8; NOMINAL_FRAME * 2 * 8]]);
+        assert_eq!(samples.len(), NOMINAL_FRAME * QUEUE_FRAMES);
     }
 }

@@ -5,7 +5,6 @@
 //! Keeping the picker out of `config.toml` means a click never rewrites the
 //! user's layered configuration.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use ovvc_ipc::VideoOptions;
@@ -21,9 +20,7 @@ pub fn path(data_dir: &Path) -> PathBuf {
 /// A malformed file falls back to the configuration seed rather than stopping
 /// the daemon; the first accepted write repairs it.
 pub fn load(data_dir: &Path) -> Option<VideoOptions> {
-    fs::read(path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    crate::fsutil::load_json(&path(data_dir))
         .filter(|options: &VideoOptions| options.validate().is_ok())
 }
 
@@ -32,13 +29,13 @@ pub fn save(data_dir: &Path, options: &VideoOptions) -> std::io::Result<()> {
     options
         .validate()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    let bytes = serde_json::to_vec_pretty(options).map_err(std::io::Error::other)?;
-    crate::fsutil::write_atomic(&path(data_dir), &bytes)
+    crate::fsutil::save_json(&path(data_dir), options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_missing_or_broken_file_returns_none() {
