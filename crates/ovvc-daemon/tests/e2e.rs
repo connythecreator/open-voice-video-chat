@@ -34,6 +34,10 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
+/// Tearing down several libp2p swarms is slower under Wine.
+#[cfg(windows)]
+const SHUTDOWN: Duration = Duration::from_secs(30);
+#[cfg(not(windows))]
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
 /// Two daemons in one test binary share the loopback interface and mDNS is not

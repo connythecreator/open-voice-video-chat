@@ -25,6 +25,10 @@ const STARTUP: Duration = Duration::from_secs(15);
 // propagation waits below are generous because a loaded CI runner can take
 // well over the ten seconds a developer sees locally.
 const BUDGET: Duration = Duration::from_secs(90);
+/// Tearing down several libp2p swarms is slower under Wine.
+#[cfg(windows)]
+const SHUTDOWN: Duration = Duration::from_secs(30);
+#[cfg(not(windows))]
 const SHUTDOWN: Duration = Duration::from_secs(10);
 const TEST_TONE_HZ: &str = "440";
 
@@ -170,13 +174,12 @@ async fn wait_peers(client: &DaemonClient, guild_id: GuildId, want: usize) {
 
 async fn wait_members(client: &DaemonClient, guild_id: GuildId, want: usize) {
     wait_for(BUDGET, "the guild roster", || async {
-        let count = expect(
-            client.call(Op::ListMembers { guild_id }).await,
-            |reply| match reply {
-                Reply::Members(members) => Some(members.len()),
-                _ => None,
-            },
-        );
+        // The roster read can arrive before this node has imported its own
+        // membership, which is a transient error rather than a failure.
+        let count = match client.call(Op::ListMembers { guild_id }).await {
+            Ok(Reply::Members(members)) => members.len(),
+            _ => 0,
+        };
         (count >= want).then_some(())
     })
     .await;
@@ -369,15 +372,13 @@ async fn a_direct_message_call_joins_both_sides_on_one_channel() {
         "A is not in its own direct call"
     );
 
-    // The channel event has to reach B before it can join.
+    // The channel event has to reach B before it can join. Until B has
+    // imported its membership the read is refused, so retry rather than fail.
     wait_for(BUDGET, "the direct call channel on B", || async {
-        let channels = expect(
-            client_b.call(Op::ChannelTree { guild_id: dm_id }).await,
-            |reply| match reply {
-                Reply::ChannelTree(tree) => Some(tree.channels.clone()),
-                _ => None,
-            },
-        );
+        let channels = match client_b.call(Op::ChannelTree { guild_id: dm_id }).await {
+            Ok(Reply::ChannelTree(tree)) => tree.channels.clone(),
+            _ => Vec::new(),
+        };
         channels
             .iter()
             .any(|candidate| candidate.id == channel && candidate.kind == ChannelKind::Voice)
@@ -385,6 +386,10 @@ async fn a_direct_message_call_joins_both_sides_on_one_channel() {
     })
     .await;
 
+    // A voice join checks the roster, so both sides must know the direct
+    // guild's membership before B joins.
+    wait_members(&client_a, dm_id, 2).await;
+    wait_members(&client_b, dm_id, 2).await;
     expect(
         client_b
             .call(Op::VoiceJoin {

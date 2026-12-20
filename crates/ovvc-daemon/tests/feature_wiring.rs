@@ -185,6 +185,15 @@ async fn a_default_build_reports_null_and_a_pipewire_build_reports_auto() {
                 "auto is the configured selection, and Linux has a live backend behind it: \
                  {report:?}"
             );
+        } else if cfg!(target_os = "windows") {
+            assert!(
+                compiled.contains(&"wasapi".to_string()),
+                "the WASAPI backend is compiled on Windows: {report:?}"
+            );
+            assert_eq!(
+                report.audio_backend_selected, "auto",
+                "auto is the configured selection, and Windows has WASAPI behind it: {report:?}"
+            );
         } else {
             assert_eq!(
                 report.audio_backend_selected, "null",
