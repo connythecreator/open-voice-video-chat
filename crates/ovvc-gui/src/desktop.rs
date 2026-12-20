@@ -139,6 +139,10 @@ where
         allowed: config.plugins.allowed.len(),
     };
     let data_dir = ovvc_frontend::setup::data_dir(config.data_dir.as_deref())?;
+    // Read the layout before the daemon opens (and migrates) the store, so the
+    // load surface can say that an update is in progress.
+    let data_migrating = ovvc_core::data_format::needs_migration(&data_dir).unwrap_or(false);
+    let data_from = ovvc_core::data_format::read(&data_dir).ok().flatten();
     let endpoint = ovvc_frontend::setup::endpoint(
         args.endpoint.as_deref(),
         config.socket.as_deref(),
@@ -201,7 +205,7 @@ where
     let startup = if screenshot.is_some() {
         Startup::disabled()
     } else {
-        Startup::new(plugin_policy, Instant::now())
+        Startup::with_data(plugin_policy, Instant::now(), data_migrating, data_from)
     };
     eframe::run_native(
         APP_NAME,

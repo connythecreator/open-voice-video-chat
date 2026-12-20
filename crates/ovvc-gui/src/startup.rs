@@ -32,6 +32,7 @@ pub const HOLD: Duration = Duration::from_secs(1);
 /// The four startup stages, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
+    Data,
     Settings,
     Plugins,
     Commune,
@@ -39,10 +40,17 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 4] = [Stage::Settings, Stage::Plugins, Stage::Commune, Stage::Dms];
+    pub const ALL: [Stage; 5] = [
+        Stage::Data,
+        Stage::Settings,
+        Stage::Plugins,
+        Stage::Commune,
+        Stage::Dms,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Stage::Data => "data",
             Stage::Settings => "settings",
             Stage::Plugins => "plugins",
             Stage::Commune => "commune",
@@ -52,6 +60,7 @@ impl Stage {
 
     pub fn index(self) -> usize {
         match self {
+            Stage::Data => 4,
             Stage::Settings => 0,
             Stage::Plugins => 1,
             Stage::Commune => 2,
@@ -134,7 +143,7 @@ pub struct Progress {
 }
 
 pub struct Startup {
-    stages: [StageState; 4],
+    stages: [StageState; 5],
     log: Vec<LogEntry>,
     started: Instant,
     active_since: Instant,
@@ -165,12 +174,16 @@ pub struct Startup {
     /// The last channel count the window reported, used by the details header.
     channel_count: usize,
     settings_ready: bool,
+    /// The data layout this start upgraded from, when the startup window
+    /// detected an older directory before the daemon opened it.
+    data_from: Option<u32>,
 }
 
 impl Startup {
     pub fn new(plugins: Plugins, now: Instant) -> Self {
         let mut startup = Self {
             stages: [
+                StageState::Pending,
                 StageState::Pending,
                 StageState::Pending,
                 StageState::Pending,
@@ -197,15 +210,32 @@ impl Startup {
             dm_unread_logged: false,
             channel_count: 0,
             settings_ready: true,
+            data_from: None,
         };
         startup.log_ok("settings", "loaded profile, theme, audio and network");
         startup.log_ok("settings", "settings applied without errors");
         startup.stages[Stage::Settings.index()] = StageState::Done("ready".to_string());
+        startup.stages[Stage::Data.index()] = StageState::Done("ready".to_string());
         startup.scan_plugins();
         if startup.failure.is_none() {
             startup.stages[Stage::Commune.index()] = StageState::Active;
             startup.active_since = now;
             startup.log_info("commune", "starting the local service");
+        }
+        startup
+    }
+
+    /// Start with a data layout that this build will upgrade.
+    ///
+    /// The window reads the version file before the daemon opens the store, so
+    /// it can say that an update is in progress. The daemon performs the
+    /// migration; the stage completes when the connection is accepted.
+    pub fn with_data(plugins: Plugins, now: Instant, migrating: bool, from: Option<u32>) -> Self {
+        let mut startup = Self::new(plugins, now);
+        if migrating {
+            startup.data_from = from;
+            startup.stages[Stage::Data.index()] = StageState::Active;
+            startup.log_info("data", "updating your data");
         }
         startup
     }
@@ -343,6 +373,14 @@ impl Startup {
             Message::Reply { tag, result } => self.observe_reply(tag, result, now),
             Message::DaemonState(state) => {
                 if state.connected {
+                    if matches!(self.stage(Stage::Data), StageState::Active) {
+                        let detail = match self.data_from {
+                            Some(version) => format!("updated from layout {version}"),
+                            None => "updated".to_string(),
+                        };
+                        self.stages[Stage::Data.index()] = StageState::Done(detail.clone());
+                        self.log_ok("data", &detail);
+                    }
                     self.log_ok("commune", "connected");
                 } else if state.terminal && self.failure.is_none() {
                     // A rejected handshake or protocol mismatch will not fix
@@ -579,6 +617,10 @@ impl Startup {
                     self.stages[Stage::Commune.index()] = StageState::Active;
                     self.log_info("commune", "retrying the commune sync");
                 }
+            }
+            Stage::Data => {
+                self.stages[Stage::Data.index()] = StageState::Active;
+                self.log_info("data", "retrying the data update");
             }
             Stage::Commune => {
                 self.identity = false;
@@ -1240,6 +1282,35 @@ mod tests {
     }
 
     #[test]
+    fn a_data_update_is_visible_and_completes_on_connect() {
+        let now = Instant::now();
+        let mut startup = Startup::with_data(Plugins { allowed: 0 }, now, true, Some(0));
+        assert_eq!(startup.stage(Stage::Data), &StageState::Active);
+        startup.observe(
+            &Message::DaemonState(ovvc_ipc::ConnectionState {
+                connected: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        match startup.stage(Stage::Data) {
+            StageState::Done(text) => assert!(text.contains("layout 0"), "{text}"),
+            other => panic!("data stage is {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_data_update_is_absent_when_the_layout_is_current() {
+        let now = Instant::now();
+        let startup = Startup::new(Plugins { allowed: 0 }, now);
+        assert_eq!(
+            startup.stage(Stage::Data),
+            &StageState::Done("ready".into())
+        );
+        assert_eq!(startup.done_count(), 3);
+    }
+
+    #[test]
     fn a_security_failure_cannot_open_offline() {
         let now = Instant::now();
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
@@ -1288,7 +1359,7 @@ mod tests {
         assert!(startup.is_open());
         assert!(startup.gate_ready());
         assert!(startup.can_open(Instant::now()));
-        assert_eq!(startup.done_count(), 4);
+        assert_eq!(startup.done_count(), Stage::ALL.len());
     }
 
     #[test]
