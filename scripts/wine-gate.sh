@@ -287,7 +287,7 @@ for line in open(sys.argv[1]):
     print(f"{package}\t{item['target']['name']}\t{executable}")
 PY
     local total=0 failed=0
-    local limit="${OVVC_WINE_TEST_TIMEOUT:-1800}"
+    local limit="${OVVC_WINE_TEST_TIMEOUT:-900}"
     : > "$LOGS/summary-tests.tsv"
     while IFS=$'\t' read -r package name executable; do
         [[ -z "$package" ]] && continue
