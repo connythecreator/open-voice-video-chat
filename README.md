@@ -13,8 +13,13 @@ and no telemetry.
   company's servers. Each member keeps their own copy of a space and can use it
   without a central service.
 - **Your keys stay with you.** Voice and video are end-to-end encrypted, and
-  every message is signed by its author, so another member cannot quietly
-  change it.
+  their keys use post-quantum key agreement alongside today's algorithms.
+  Every message is signed by its author with a hybrid post-quantum signature,
+  so another member cannot quietly change it and a future quantum computer
+  does not undo that check.
+- **Post-quantum protection is the default.** There is no switch to turn on:
+  calls use hybrid post-quantum key agreement and messages carry hybrid
+  post-quantum signatures.
 - **An optional server is still yours.** A community can run a server to host a
   copy of a space and help members connect, but no server is required and it
   never holds your private keys. If a community uses one, that server stores a
