@@ -193,6 +193,11 @@ jobs:
       - name: Audio probe
         run: cargo test --locked -p ovvc-audio --features probe --test null_backend
 
+      # The fuzz targets keep their own cargo-fuzz workspace, but the checked-in
+      # seed corpus is generated and checked by a normal test.
+      - name: Fuzz seed corpus
+        run: cargo test --manifest-path fuzz/Cargo.toml --test seeds --locked
+
   msrv:
     name: Minimum supported Rust version
     runs-on: ubuntu-24.04
