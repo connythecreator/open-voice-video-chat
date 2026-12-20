@@ -149,7 +149,7 @@ fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palet
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
-                let count = format!("{} / 4", startup.done_count());
+                let count = format!("{} / {}", startup.done_count(), Stage::ALL.len());
                 ui.label(RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
             });
         },
@@ -492,6 +492,9 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
     if startup.gate_ready() {
         return "opening the main window".to_string();
     }
+    if matches!(startup.stage(Stage::Data), StageState::Active) {
+        return "updating your data".to_string();
+    }
     match startup.stage(Stage::Commune) {
         StageState::Active => {
             let channel = state
@@ -523,6 +526,7 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
 
 fn failure_title(failure: &Failure) -> &'static str {
     match failure.stage {
+        Stage::Data => "could not update your data",
         Stage::Settings => "could not load settings",
         Stage::Plugins => "could not load plugins",
         Stage::Commune => "could not reach the commune",

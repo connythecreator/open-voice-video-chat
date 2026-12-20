@@ -47,6 +47,7 @@ mismatch fails the check. The gate runs it before tagging.
 | `POLICY_VERSION` | guild policy schema | `ovvc-core` | `ovvc-utils` |
 | `CONFIG_VERSION` | layered config schema | `ovvc-config` | `ovvc-utils` |
 | `SHARD_FORMAT_VERSION` | redb shard layout | `ovvc-store` | `ovvc-utils` |
+| `DATA_FORMAT_VERSION` | data-directory layout and migration gate | `ovvc-core` | `ovvc-utils` |
 | `MEDIA_VERSION` | media packet version | `ovvc-media` | `ovvc-utils` |
 | `VIDEO_FRAGMENT_VERSION` | video fragment version | `ovvc-media` | `ovvc-utils` |
 | `COURIER_VERSION` | courier bundle version | `ovvc-media` | `ovvc-utils` |
@@ -103,6 +104,7 @@ INVITE_VERSION=1.0.0 ovvc-utils
 POLICY_VERSION=2 ovvc-utils
 CONFIG_VERSION=2 ovvc-utils
 SHARD_FORMAT_VERSION=1 ovvc-utils
+DATA_FORMAT_VERSION=1 ovvc-utils
 MEDIA_VERSION=1 ovvc-utils
 VIDEO_FRAGMENT_VERSION=1 ovvc-utils
 COURIER_VERSION=1 ovvc-utils
