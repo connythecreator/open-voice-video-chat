@@ -66,6 +66,8 @@ are still unproven.
 ## Known limits to state in the notes
 
 - macOS is not built in this release.
+- The Windows tray is not shipped yet; the daemon logs a notice and continues
+  without one.
 - The plugin host remains disabled by default and the sandbox is still being
   hardened.
 - Screen capture on Linux X11 still uses the FFmpeg `x11grab` path; Windows GDI
