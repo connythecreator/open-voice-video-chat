@@ -6,9 +6,7 @@
 //! teardown are identical, so they live here; each test keeps only the command
 //! line and configuration that it is actually exercising.
 
-use ovvc_ipc::Endpoint;
-#[cfg(not(unix))]
-use ovvc_ipc::endpoint_ready;
+use ovvc_ipc::{Endpoint, endpoint_ready};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -199,23 +197,29 @@ impl DaemonProcess {
         &self.endpoint
     }
 
+    /// Whether the daemon's endpoint no longer accepts a connection, on either
+    /// transport. A Unix socket file can linger after the listener closes, so
+    /// this probes a connection rather than checking the path.
+    pub fn endpoint_gone(&self) -> bool {
+        !endpoint_ready(&self.endpoint, Duration::ZERO)
+    }
+
     /// Start a daemon from an explicit config file under a fresh isolated
     /// root.
     ///
-    /// `config` formats the TOML from the generated data directory and socket.
-    /// `args` adds flags after `--config`; `pass_paths` also passes
-    /// `--data-dir` and `--socket` on the command line for tests that supply
-    /// their own fixed config text.
+    /// `config` formats the TOML from the generated data directory and
+    /// transport endpoint. `args` adds flags after `--config`; `pass_paths`
+    /// also passes `--data-dir` and the endpoint on the command line for tests
+    /// that supply their own fixed config text.
     pub fn start_with_config(
-        config: impl FnOnce(&Path, &Path) -> String,
+        config: impl FnOnce(&Path, &Endpoint) -> String,
         args: &[&str],
         pass_paths: bool,
     ) -> Self {
         let root = root();
-        let socket = root.run.join("daemon.sock");
         let endpoint = test_endpoint(&root.run);
         let config_file = root.temp.path().join("daemon.toml");
-        std::fs::write(&config_file, config(&root.data, &socket)).expect("write daemon config");
+        std::fs::write(&config_file, config(&root.data, &endpoint)).expect("write daemon config");
         let mut command = Command::new(BIN);
         command.arg("--config").arg(&config_file);
         for arg in args {
@@ -223,14 +227,27 @@ impl DaemonProcess {
         }
         if pass_paths {
             command.arg("--data-dir").arg(&root.data);
-            #[cfg(unix)]
-            command.arg("--socket").arg(&socket);
-            #[cfg(not(unix))]
             command.arg("--endpoint").arg(endpoint.to_string());
         }
         isolate(&mut command, root.temp.path());
         let child = spawn_captured(&mut command);
         DaemonProcess::new_with_endpoint(child, root.temp, endpoint, root.data)
+    }
+
+    /// Start a daemon with the default configuration under a fresh isolated
+    /// root, on the transport this target uses (a Unix socket or a named pipe).
+    pub fn start_isolated() -> Self {
+        let root = root();
+        let endpoint = test_endpoint(&root.run);
+        let mut command = Command::new(BIN);
+        command.arg("--data-dir").arg(&root.data);
+        #[cfg(unix)]
+        command.arg("--socket").arg(root.run.join("daemon.sock"));
+        #[cfg(not(unix))]
+        command.arg("--endpoint").arg(endpoint.to_string());
+        isolate(&mut command, root.temp.path());
+        let child = spawn_captured(&mut command);
+        Self::new_with_endpoint(child, root.temp, endpoint, root.data)
     }
 
     #[cfg(unix)]
@@ -406,6 +423,11 @@ pub struct Root {
     pub data: PathBuf,
     pub run: PathBuf,
     pub home: PathBuf,
+}
+
+/// The endpoint a daemon listens on for a test directory.
+pub fn endpoint_for(dir: &Path) -> Endpoint {
+    test_endpoint(dir)
 }
 
 /// The endpoint a test daemon listens on.

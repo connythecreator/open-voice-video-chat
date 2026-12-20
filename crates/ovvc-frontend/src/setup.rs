@@ -23,6 +23,7 @@ pub fn load_config(
         profile,
         data_dir,
         socket,
+        endpoint: None,
         theme: None,
     };
     load(&paths, overrides).context("loading configuration")
@@ -36,11 +37,13 @@ pub fn data_dir(configured: Option<&Path>) -> Result<PathBuf> {
     )
 }
 
-/// The control endpoint: the explicit flag, then the configured socket, then
-/// the per-user default. A transport this build cannot open fails here instead
-/// of opening a frontend that can never reach its daemon.
+/// The control endpoint: the explicit flag, then the configured endpoint, then
+/// the configured socket, then the per-user default. A transport this build
+/// cannot open fails here instead of opening a frontend that can never reach
+/// its daemon.
 pub fn endpoint(
     explicit: Option<&str>,
+    configured: Option<&str>,
     socket: Option<&Path>,
     data_dir: &Path,
 ) -> Result<Endpoint> {
@@ -51,7 +54,14 @@ pub fn endpoint(
         ),
         None => None,
     };
-    let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit, socket);
+    let configured = match configured {
+        Some(raw) => Some(
+            raw.parse::<Endpoint>()
+                .with_context(|| format!("parsing the configured endpoint {raw:?}"))?,
+        ),
+        None => None,
+    };
+    let endpoint = ovvc_ipc::resolve_endpoint(data_dir, explicit.or(configured), socket);
     ovvc_ipc::require_supported(&endpoint).map_err(|error| anyhow::anyhow!(error))?;
     Ok(endpoint)
 }

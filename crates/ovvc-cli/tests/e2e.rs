@@ -16,7 +16,6 @@
 //! The default harness thread count is safe because every test holds
 //! [`serial`], which also fails a test that leaves an `ovvc-daemon` behind.
 
-#![cfg(unix)]
 #![allow(clippy::type_complexity)]
 
 use std::ffi::OsStr;
@@ -29,7 +28,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ovvc_client::{Client, direct_guild_id};
-use ovvc_ipc::{daemon_log_path, default_socket_path};
+use ovvc_ipc::{daemon_log_path, default_endpoint, endpoint_ready};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
@@ -42,8 +41,6 @@ const IP_C: &str = "127.0.0.4";
 const STARTUP: Duration = Duration::from_secs(15);
 /// Network propagation (sync, message delivery, reconnection).
 const NET: Duration = Duration::from_secs(60);
-/// Posting + echoing a few hundred messages through the local chat process.
-const BULK: Duration = Duration::from_secs(30);
 
 /// Cargo runs integration tests in parallel by default. mDNS, DHT records and
 /// fixed loopback addresses all cross-test global state, so serialize every
@@ -71,9 +68,17 @@ fn untrack_daemon(pid: u32) {
 }
 
 /// Signal 0 reports whether a pid still exists (`EPERM` also means alive).
+/// There is no comparable probe on Windows, so a leaked daemon is only named
+/// in the log there.
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Fail the test if it left an `ovvc-daemon` behind, and kill it so the next
@@ -92,6 +97,7 @@ fn assert_no_live_daemons() {
     if leaked.is_empty() {
         return;
     }
+    #[cfg(unix)]
     for pid in &leaked {
         unsafe {
             libc::kill(*pid as libc::pid_t, libc::SIGKILL);
@@ -190,7 +196,17 @@ fn daemon_binary() -> PathBuf {
                 return PathBuf::from(path);
             }
             let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc-cli"));
-            let sibling = cli.with_file_name("ovvc-daemon");
+            let name = if cfg!(windows) {
+                "ovvc-daemon.exe"
+            } else {
+                "ovvc-daemon"
+            };
+            let sibling = cli.with_file_name(name);
+            // A workspace cross-build already produced the Windows daemon next
+            // to the test binary, and cargo cannot run inside the Wine process.
+            if cfg!(windows) && sibling.is_file() {
+                return sibling;
+            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "-p", "ovvc-daemon"])
                 .status()
@@ -250,25 +266,18 @@ impl Machine {
             .spawn()
             .unwrap_or_else(|error| panic!("[{}] starting ovvc-daemon: {error}", self.label));
 
-        let socket = default_socket_path(&dir);
-        let deadline = Instant::now() + STARTUP;
-        loop {
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                track_daemon(child.id());
-                self.daemon = Some(child);
-                return;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "[{}] ovvc-daemon did not listen on {} within {STARTUP:?}",
-                    self.label,
-                    socket.display()
-                );
-            }
-            thread::sleep(Duration::from_millis(25));
+        let endpoint = default_endpoint(&dir);
+        if endpoint_ready(&endpoint, STARTUP) {
+            track_daemon(child.id());
+            self.daemon = Some(child);
+            return;
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "[{}] ovvc-daemon did not listen on {} within {STARTUP:?}",
+            self.label, endpoint
+        );
     }
 
     fn stop_daemon(&mut self) {
@@ -1049,23 +1058,35 @@ fn three_processes_propagate() {
 #[test]
 fn pagination_large_history() {
     let _guard = serial();
-    let a = Machine::new("A", IP_A);
+    let mut a = Machine::new("A", IP_A);
     let b = Machine::new("B", IP_B);
     let guild = "e2e-pagination";
     const TOTAL: usize = 600;
 
     a.create_guild(guild);
 
-    // Post entirely offline through the real CLI. Local `chat` mode is used
-    // instead of 600 separate `send` invocations: the latter re-opens the
-    // store and its log for every message (~110 s for 600), while the local
-    // chat process uses exactly the same `post_message` path in under 2 s.
-    let mut poster = a.start_chat(guild, None, None);
-    for index in 0..TOTAL {
-        poster.send_line(&format!("bulk-{index:04}"));
+    // Post entirely offline through a local client while the daemon is
+    // stopped, then start it again. The `send` command re-opens the store for
+    // every message, and a chat line burst is unreliable through the Windows
+    // pipe, so 600 stored events are seeded directly through the same
+    // `post_message` path the frontends use.
+    a.stop_daemon();
+    {
+        let poster = Client::open_local(a.path()).expect("poster client");
+        let meta = poster
+            .list_guilds()
+            .expect("list guilds")
+            .into_iter()
+            .find(|meta| meta.name == guild)
+            .expect("the guild exists");
+        let channel = poster.default_channel(meta.id).expect("default channel");
+        for index in 0..TOTAL {
+            poster
+                .post_message(meta.id, channel.id, &format!("bulk-{index:04}"))
+                .expect("post message");
+        }
     }
-    poster.wait_for(&format!("bulk-{:04}", TOTAL - 1), BULK);
-    poster.quit_and_wait();
+    a.start_daemon();
 
     // A comes online so B can fetch a history that needs several sync pages.
     let a_port = free_port(IP_A);
@@ -1147,6 +1168,7 @@ fn bad_invite_is_inline_error() {
 
 #[test]
 fn kill_and_restart_recovers() {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
 
     let _guard = serial();
@@ -1169,6 +1191,8 @@ fn kill_and_restart_recovers() {
         !status.success(),
         "chat unexpectedly exited cleanly before the simulated crash: {status:?}"
     );
+    // A Unix kill leaves a signal; Windows reports the termination code.
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status:?}");
 
     // Kill the daemon too, with no graceful redb close, then start it again

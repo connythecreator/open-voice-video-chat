@@ -17,7 +17,6 @@
 //! cargo test -p ovvc-daemon --test star_media_e2e -- --test-threads=1 --nocapture
 //! ```
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::time::{Duration, Instant};
@@ -45,11 +44,11 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start(transport: &str) -> Self {
         DaemonProcess::start_with_config(
-            |data_dir, socket| {
+            |data_dir, endpoint| {
                 format!(
                     "version = 2\n\
                      data_dir = {:?}\n\
-                     socket = {:?}\n\
+                     endpoint = {:?}\n\
                      [audio]\n\
                      backend = \"null\"\n\
                      sample_rate = 48000\n\
@@ -70,7 +69,7 @@ impl DaemonProcess {
                      allow_video_forwarding = true\n\
                      min_trust_tier = 0\n",
                     data_dir.display().to_string(),
-                    socket.display().to_string(),
+                    endpoint.to_string(),
                     transport
                 )
             },
@@ -91,9 +90,9 @@ async fn connect_client(daemon: &mut DaemonProcess) -> DaemonClient {
     assert!(
         daemon.wait_for_socket(STARTUP).await,
         "daemon did not bind {}",
-        daemon.socket().display()
+        daemon.endpoint()
     );
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await

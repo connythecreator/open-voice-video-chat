@@ -115,6 +115,7 @@ where
     let data_dir = ovvc_frontend::setup::data_dir(loaded.config.data_dir.as_deref())?;
     let endpoint = ovvc_frontend::setup::endpoint(
         cli.endpoint.as_deref(),
+        loaded.config.endpoint.as_deref(),
         loaded.config.socket.as_deref(),
         &data_dir,
     )?;

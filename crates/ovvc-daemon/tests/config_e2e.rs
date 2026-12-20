@@ -7,7 +7,6 @@
 //! cargo test -p ovvc-daemon --test config_e2e -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
 // The serial guard deliberately spans the whole (async) test so one daemon
 // scenario runs at a time; the test runtime is single-threaded, so the guard
 // cannot block the executor it is running on.
@@ -38,11 +37,11 @@ impl DaemonProcess {
         // and no user config file exists, so only `--config` can supply these
         // paths.
         DaemonProcess::start_with_config(
-            |data_dir, socket| {
+            |data_dir, endpoint| {
                 format!(
-                    "data_dir = {:?}\nsocket = {:?}\n",
+                    "data_dir = {:?}\nendpoint = {:?}\n",
                     data_dir.display().to_string(),
-                    socket.display().to_string()
+                    endpoint.to_string()
                 )
             },
             &[],
@@ -61,7 +60,7 @@ async fn daemon_reads_data_dir_and_socket_from_config() {
         daemon.socket.display()
     );
 
-    let client = DaemonClient::new(&daemon.socket);
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -73,7 +72,7 @@ async fn daemon_reads_data_dir_and_socket_from_config() {
         Err(error) => panic!("daemon returned an error: {error:?}"),
     };
     assert_eq!(status.data_dir, daemon.data_dir.display().to_string());
-    assert_eq!(status.socket, daemon.socket.display().to_string());
+    assert_eq!(status.socket, daemon.endpoint().socket_label());
 
     match client.call(Op::ShutdownDaemon).await {
         Ok(Reply::Unit) => {}
@@ -202,7 +201,7 @@ fn an_invalid_endpoint_flag_is_refused_with_the_value_named() {
 fn a_missing_config_file_is_refused_rather_than_ignored() {
     let _guard = serial();
     let root = support::root();
-    let socket = root.run.join("daemon.sock");
+    let endpoint = support::endpoint_for(&root.run);
     let missing = root.temp.path().join("does-not-exist.toml");
     let mut command = Command::new(support::BIN);
     command
@@ -210,10 +209,10 @@ fn a_missing_config_file_is_refused_rather_than_ignored() {
         .arg(&missing)
         .arg("--data-dir")
         .arg(&root.data)
-        .arg("--socket")
-        .arg(&socket);
+        .arg("--endpoint")
+        .arg(endpoint.to_string());
     support::isolate(&mut command, root.temp.path());
     let child = support::spawn_captured(&mut command);
-    let daemon = DaemonProcess::new(child, root.temp, socket, root.data);
+    let daemon = DaemonProcess::new_with_endpoint(child, root.temp, endpoint, root.data);
     expect_startup_refusal(daemon, &["could not read", "does-not-exist.toml"]);
 }

@@ -5,13 +5,29 @@ use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-gui");
 
+/// A transport endpoint string the config accepts on this platform.
+fn endpoint_for(dir: &Path, name: &str) -> String {
+    #[cfg(unix)]
+    {
+        format!("unix:{}", dir.join(name).display())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        format!(
+            "pipe:\\\\.\\pipe\\ovvc-cli-test-{}-{name}",
+            std::process::id()
+        )
+    }
+}
+
 /// A configuration directory isolated from the developer's real environment.
 struct Fixture {
     _dir: tempfile::TempDir,
     config_dir: PathBuf,
     system: PathBuf,
     data_dir: PathBuf,
-    socket: PathBuf,
+    endpoint: String,
 }
 
 impl Fixture {
@@ -22,19 +38,22 @@ impl Fixture {
         Self {
             system: config_dir.join("system.toml"),
             data_dir: dir.path().join("custom-data"),
-            socket: dir.path().join("custom.sock"),
+            endpoint: endpoint_for(dir.path(), "custom.sock"),
             config_dir,
             _dir: dir,
         }
     }
 
-    fn write_config(&self, data_dir: &Path, socket: &Path) {
+    fn write_config(&self, data_dir: &Path, endpoint: &str) {
+        // TOML basic strings treat a backslash as an escape, so a Windows path
+        // or named pipe has to be escaped before it is written.
+        let quote = |value: &str| value.replace('\\', "\\\\");
         std::fs::write(
             self.config_dir.join("config.toml"),
             format!(
-                "data_dir = \"{}\"\nsocket = \"{}\"\n",
-                data_dir.display(),
-                socket.display()
+                "data_dir = \"{}\"\nendpoint = \"{}\"\n",
+                quote(&data_dir.display().to_string()),
+                quote(endpoint)
             ),
         )
         .expect("write config");
@@ -44,7 +63,7 @@ impl Fixture {
         &self,
         extra: &[&str],
         data_dir_env: Option<&Path>,
-        socket_env: Option<&Path>,
+        endpoint_env: Option<&str>,
     ) -> Output {
         let config = self.config_dir.join("config.toml");
         let mut command = Command::new(BIN);
@@ -53,12 +72,13 @@ impl Fixture {
             .env("OVVC_SYSTEM_CONFIG", &self.system)
             .env_remove("OVVC_DATA_DIR")
             .env_remove("OVVC_SOCKET")
+            .env_remove("OVVC_ENDPOINT")
             .env_remove("OVVC_PROFILE");
         if let Some(data_dir) = data_dir_env {
             command.env("OVVC_DATA_DIR", data_dir);
         }
-        if let Some(socket) = socket_env {
-            command.env("OVVC_SOCKET", socket);
+        if let Some(endpoint) = endpoint_env {
+            command.env("OVVC_ENDPOINT", endpoint);
         }
         command
             .arg("--config")
@@ -109,9 +129,9 @@ fn an_unknown_flag_is_rejected() {
 }
 
 #[test]
-fn print_paths_honours_the_config_data_dir_and_socket() {
+fn print_paths_honours_the_config_data_dir_and_endpoint() {
     let fixture = Fixture::new();
-    fixture.write_config(&fixture.data_dir, &fixture.socket);
+    fixture.write_config(&fixture.data_dir, &fixture.endpoint);
 
     let output = fixture.run(&["--print-paths"], None, None);
     assert!(
@@ -124,19 +144,19 @@ fn print_paths_honours_the_config_data_dir_and_socket() {
         Some(fixture.data_dir.display().to_string().as_str())
     );
     assert_eq!(
-        printed(&output, "socket").as_deref(),
-        Some(fixture.socket.display().to_string().as_str())
+        printed(&output, "endpoint").as_deref(),
+        Some(fixture.endpoint.as_str())
     );
 }
 
 #[test]
-fn environment_overrides_the_config_data_dir_and_socket() {
+fn environment_overrides_the_config_data_dir_and_endpoint() {
     let fixture = Fixture::new();
-    fixture.write_config(&fixture.data_dir, &fixture.socket);
+    fixture.write_config(&fixture.data_dir, &fixture.endpoint);
     let env_data = fixture._dir.path().join("env-data");
-    let env_socket = fixture._dir.path().join("env.sock");
+    let env_endpoint = endpoint_for(fixture._dir.path(), "env.sock");
 
-    let output = fixture.run(&["--print-paths"], Some(&env_data), Some(&env_socket));
+    let output = fixture.run(&["--print-paths"], Some(&env_data), Some(&env_endpoint));
     assert!(
         output.status.success(),
         "{}",
@@ -147,7 +167,7 @@ fn environment_overrides_the_config_data_dir_and_socket() {
         Some(env_data.display().to_string().as_str())
     );
     assert_eq!(
-        printed(&output, "socket").as_deref(),
-        Some(env_socket.display().to_string().as_str())
+        printed(&output, "endpoint").as_deref(),
+        Some(env_endpoint.as_str())
     );
 }

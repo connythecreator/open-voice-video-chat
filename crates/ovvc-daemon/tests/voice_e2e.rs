@@ -12,10 +12,9 @@
 //! cargo test -p ovvc-daemon --test voice_e2e -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![allow(clippy::await_holding_lock)]
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ovvc_control::{CallTopology, ControlSnapshot, SessionId, VoiceSnapshot};
@@ -37,20 +36,11 @@ use support::DaemonProcess;
 
 impl DaemonProcess {
     fn start() -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
-        let data_dir = dir.path().to_path_buf();
-        let mut command = Command::new(support::BIN);
-        command
-            .arg("--data-dir")
-            .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket);
-        let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir)
+        DaemonProcess::start_isolated()
     }
 }
 
+#[track_caller]
 fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) -> Option<T>) -> T {
     match result {
         Ok(reply) => want(&reply).unwrap_or_else(|| panic!("unexpected reply: {reply:?}")),
@@ -59,7 +49,7 @@ fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) ->
 }
 
 async fn connect_client(daemon: &DaemonProcess) -> DaemonClient {
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -262,7 +252,14 @@ async fn voice_signalling_crosses_two_real_daemons() {
     connect(&client_a, guild_id, "/ip4/127.0.0.1/tcp/0", Vec::new()).await;
     let state_a = wait_listening(&client_a, guild_id).await;
     let peer_a = state_a.peer_id.clone().expect("A peer id");
-    let addr_a = state_a.listen_addresses[0].clone();
+    // Prefer loopback so the test does not depend on a LAN, VPN or firewall
+    // permitting the host's other interface addresses.
+    let addr_a = state_a
+        .listen_addresses
+        .iter()
+        .find(|address| address.starts_with("/ip4/127.0.0.1/"))
+        .cloned()
+        .unwrap_or_else(|| state_a.listen_addresses[0].clone());
 
     let invite = expect(
         client_a

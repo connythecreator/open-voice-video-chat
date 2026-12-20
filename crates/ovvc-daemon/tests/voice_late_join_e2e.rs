@@ -25,7 +25,6 @@
 //! assume only one pair is talking. The same guard fails the test if its
 //! daemons are still alive when it returns.
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::process::{Child, Command};
@@ -55,9 +54,9 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start() -> Self {
         DaemonProcess::start_with_config(
-            |data_dir, socket| {
+            |data_dir, endpoint| {
                 format!(
-                    "data_dir = {:?}\nsocket = {:?}\n\
+                    "data_dir = {:?}\nendpoint = {:?}\n\
                      [audio]\n\
                      backend = \"null\"\n\
                      sample_rate = 48000\n\
@@ -70,7 +69,7 @@ impl DaemonProcess {
                      allow_loopback_candidates = true\n\
                      allow_lan_candidates = true\n",
                     data_dir.display().to_string(),
-                    socket.display().to_string()
+                    endpoint.to_string()
                 )
             },
             &["--audio-test-tone-hz", TEST_TONE_HZ],
@@ -122,17 +121,17 @@ async fn connect_client(daemon: &mut DaemonProcess) -> DaemonClient {
         if now >= deadline {
             panic!(
                 "daemon did not accept on {} within {STARTUP:?}",
-                daemon.socket().display()
+                daemon.endpoint()
             );
         }
         let remaining = deadline - now;
         if !daemon.wait_for_socket(remaining).await {
             panic!(
                 "daemon did not bind {} within {STARTUP:?}",
-                daemon.socket().display()
+                daemon.endpoint()
             );
         }
-        let client = DaemonClient::new(daemon.socket());
+        let client = DaemonClient::new(daemon.endpoint().clone());
         match client.wait_connected(remaining).await {
             Ok(_) => return client,
             Err(error) => {

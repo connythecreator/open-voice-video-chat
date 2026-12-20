@@ -139,6 +139,7 @@ fn load_config(args: &Args) -> Result<LoadedConfig> {
         profile: args.profile.clone(),
         data_dir: args.data_dir.clone(),
         socket: args.socket.clone(),
+        endpoint: args.endpoint.clone(),
         theme: None,
     };
     load(&paths, overrides)
@@ -227,10 +228,22 @@ where
         Some(raw) => raw
             .parse::<Endpoint>()
             .with_context(|| format!("parsing --endpoint {raw:?}"))?,
-        None => match args.socket.clone().or_else(|| loaded.config.socket.clone()) {
-            Some(socket) => Endpoint::Unix(socket),
-            None => default_endpoint(&data_dir),
-        },
+        None => {
+            let configured = match loaded.config.endpoint.as_deref() {
+                Some(raw) => Some(
+                    raw.parse::<Endpoint>()
+                        .with_context(|| format!("parsing the configured endpoint {raw:?}"))?,
+                ),
+                None => None,
+            };
+            match configured
+                .or_else(|| args.socket.clone().map(Endpoint::Unix))
+                .or_else(|| loaded.config.socket.clone().map(Endpoint::Unix))
+            {
+                Some(endpoint) => endpoint,
+                None => default_endpoint(&data_dir),
+            }
+        }
     };
 
     // Notifications are opt-in. The tray is on by default through the

@@ -16,8 +16,6 @@
 //! cargo test -p ovvc-daemon --test hybrid_handshake_e2e -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
-
 use std::time::{Duration, Instant};
 
 use ovvc_control::{MediaKeySchedule, VoiceAudioStats, VoiceSnapshot};
@@ -88,9 +86,9 @@ async fn connect_client(daemon: &mut DaemonProcess) -> DaemonClient {
     assert!(
         daemon.wait_for_socket(STARTUP).await,
         "daemon did not bind {}",
-        daemon.socket().display()
+        daemon.endpoint()
     );
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await

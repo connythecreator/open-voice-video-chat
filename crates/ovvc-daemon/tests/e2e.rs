@@ -18,7 +18,6 @@
 //! scenario at a time. The guard also fails a test that leaves its daemon
 //! behind.
 
-#![cfg(unix)]
 // The serial guard deliberately spans the whole (async) test so one daemon
 // scenario runs at a time; the test runtime is single-threaded, so the guard
 // cannot block the executor it is running on.
@@ -35,6 +34,10 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-daemon");
 const STARTUP: Duration = Duration::from_secs(15);
+/// Tearing down several libp2p swarms is slower under Wine.
+#[cfg(windows)]
+const SHUTDOWN: Duration = Duration::from_secs(30);
+#[cfg(not(windows))]
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
 /// Two daemons in one test binary share the loopback interface and mDNS is not
@@ -52,16 +55,16 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let data_dir = dir.path().to_path_buf();
         let mut command = Command::new(support::BIN);
         command
             .arg("--data-dir")
             .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir)
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir)
     }
 }
 
@@ -76,7 +79,7 @@ fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) ->
 async fn daemon_serves_a_full_frontend_session() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     let connected = client
         .wait_connected(STARTUP)
         .await
@@ -342,7 +345,7 @@ async fn daemon_serves_a_full_frontend_session() {
         .await
         .expect("daemon exits after ShutdownDaemon");
     assert!(status.success(), "daemon exit status: {status}");
-    assert!(!daemon.socket().exists(), "socket should be removed");
+    assert!(daemon.endpoint_gone(), "socket should be removed");
     assert!(
         !daemon.data_dir().join(ovvc_ipc::DAEMON_INFO_FILE).exists(),
         "discovery record should be removed"
@@ -353,10 +356,10 @@ async fn daemon_serves_a_full_frontend_session() {
 async fn durable_state_survives_a_daemon_restart() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
-    let socket = daemon.socket().to_path_buf();
+    let endpoint = daemon.endpoint().clone();
     let data_dir = daemon.data_dir().to_path_buf();
 
-    let first = DaemonClient::new(&socket);
+    let first = DaemonClient::new(endpoint.clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -406,7 +409,7 @@ async fn durable_state_survives_a_daemon_restart() {
     // A second process against the same data directory: the store reopens and
     // the identity, guild and message are all still there.
     let mut second = DaemonProcess::start_at(&data_dir);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     let connected = client
         .wait_connected(STARTUP)
         .await
@@ -455,10 +458,10 @@ async fn durable_state_survives_a_daemon_restart() {
 async fn a_restarted_daemon_rejoins_the_network_it_was_online_in() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
-    let socket = daemon.socket().to_path_buf();
+    let endpoint = daemon.endpoint().clone();
     let data_dir = daemon.data_dir().to_path_buf();
 
-    let first = DaemonClient::new(&socket);
+    let first = DaemonClient::new(endpoint.clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -514,7 +517,7 @@ async fn a_restarted_daemon_rejoins_the_network_it_was_online_in() {
     // to rejoin, which is exactly what was broken when the two machines went
     // quiet after a daemon restart.
     let mut second = DaemonProcess::start_at(&data_dir);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -538,10 +541,10 @@ async fn a_restarted_daemon_rejoins_the_network_it_was_online_in() {
 async fn leaving_a_guild_clears_its_network_intent() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
-    let socket = daemon.socket().to_path_buf();
+    let endpoint = daemon.endpoint().clone();
     let data_dir = daemon.data_dir().to_path_buf();
 
-    let first = DaemonClient::new(&socket);
+    let first = DaemonClient::new(endpoint.clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -590,7 +593,7 @@ async fn leaving_a_guild_clears_its_network_intent() {
     assert!(status.success());
 
     let mut second = DaemonProcess::start_at(&data_dir);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -629,7 +632,7 @@ async fn an_interactive_daemon_connects_a_guild_with_no_saved_intent() {
     let mut daemon = DaemonProcess::start();
     let data_dir = daemon.data_dir().to_path_buf();
 
-    let first = DaemonClient::new(daemon.socket());
+    let first = DaemonClient::new(daemon.endpoint().clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -661,7 +664,7 @@ async fn an_interactive_daemon_connects_a_guild_with_no_saved_intent() {
     );
 
     let mut second = DaemonProcess::start_at_with(&data_dir, true);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -692,7 +695,7 @@ async fn a_disconnect_during_resume_is_not_undone() {
     let mut daemon = DaemonProcess::start();
     let data_dir = daemon.data_dir().to_path_buf();
 
-    let first = DaemonClient::new(daemon.socket());
+    let first = DaemonClient::new(daemon.endpoint().clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -740,7 +743,7 @@ async fn a_disconnect_during_resume_is_not_undone() {
         .expect("first daemon exits");
 
     let mut second = DaemonProcess::start_at(&data_dir);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -794,7 +797,7 @@ async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
 
     let mut daemon = DaemonProcess::start();
     let data_dir = daemon.data_dir().to_path_buf();
-    let first = DaemonClient::new(daemon.socket());
+    let first = DaemonClient::new(daemon.endpoint().clone());
     first
         .wait_connected(STARTUP)
         .await
@@ -842,7 +845,7 @@ async fn a_guild_whose_saved_port_is_busy_is_retried_without_a_restart() {
         .expect("write intent");
 
     let mut second = DaemonProcess::start_at_with_args(&data_dir, &["--network-repair-secs", "1"]);
-    let client = DaemonClient::new(second.socket());
+    let client = DaemonClient::new(second.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await
@@ -908,36 +911,36 @@ impl DaemonProcess {
     /// shorten a production retry interval.
     fn start_at_with_args(data_dir: &Path, args: &[&str]) -> Self {
         let dir = TempDir::new().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let mut command = Command::new(BIN);
         command
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--socket")
-            .arg(&socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         for arg in args {
             command.arg(arg);
         }
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir.to_path_buf())
     }
 
     /// Restart against an existing data directory, optionally as an
     /// interactive frontend would (`--online`).
     fn start_at_with(data_dir: &Path, online: bool) -> Self {
         let dir = TempDir::new().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let mut command = Command::new(BIN);
         command
             .arg("--data-dir")
             .arg(data_dir)
-            .arg("--socket")
-            .arg(&socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         if online {
             command.arg("--online");
         }
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir.to_path_buf())
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir.to_path_buf())
     }
 }
 
@@ -1003,7 +1006,7 @@ async fn profile_ops_and_the_direct_message_list_roundtrip() {
 
     let _guard = serial();
     let mut daemon = DaemonProcess::start();
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     let connected = client
         .wait_connected(STARTUP)
         .await
