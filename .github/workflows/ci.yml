@@ -113,7 +113,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test (workspace without the daemon end-to-end suites)
-        run: cargo test --workspace --locked --exclude ovvc-daemon
+        run: cargo test --workspace --locked --exclude ovvc-daemon -- --test-threads=1
 
       - name: Daemon unit tests
         run: cargo test -p ovvc-daemon --lib --locked
