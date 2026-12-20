@@ -266,10 +266,18 @@ fn spawn_daemon(
         .arg("--notify")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        // A daemon that exits on a bad config or a busy store explains
-        // itself on stderr. Discarding it left the window on "offline"
-        // with nothing to report.
-        .stderr(std::process::Stdio::inherit())
+        // A daemon that exits on a bad config or a busy store explains itself
+        // in its log. Inheriting stderr would tie the daemon's lifetime to this
+        // window's terminal pipe, and a launched-from-a-capture case would
+        // never see end-of-file after the window closed.
+        .stderr(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(ovvc_ipc::daemon_log_path(data_dir))
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null()),
+        )
         .spawn()
     {
         Ok(_) => {
