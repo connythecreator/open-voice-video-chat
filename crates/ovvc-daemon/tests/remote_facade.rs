@@ -5,8 +5,6 @@
 //! regression in an op conversion, reply match or daemon dispatch fails here
 //! without needing a display or a terminal.
 
-#![cfg(unix)]
-
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -47,14 +45,14 @@ impl DaemonProcess {
         if let Some(text) = config_toml {
             std::fs::write(config_dir.join("config.toml"), text).expect("config file");
         }
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let data_dir = dir.path().to_path_buf();
         let mut command = Command::new(support::BIN);
         command
             .arg("--data-dir")
             .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket)
+            .arg("--endpoint")
+            .arg(endpoint.to_string())
             .env("OVVC_CONFIG_DIR", &config_dir)
             .env("OVVC_SYSTEM_CONFIG", dir.path().join("system.toml"))
             .env("OVVC_SYSTEM_CONFIG_DIR", dir.path().join("system.d"))
@@ -64,14 +62,14 @@ impl DaemonProcess {
             .env_remove("OVVC_DATA_DIR")
             .env_remove("OVVC_SOCKET");
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir)
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir)
     }
 }
 
-fn attach_remote(socket: &Path, data_dir: &Path) -> RemoteClient {
+fn attach_remote(endpoint: &ovvc_ipc::Endpoint, data_dir: &Path) -> RemoteClient {
     let options = ovvc_remote::ConnectOptions {
         spawn_daemon: false,
-        socket: Some(socket.to_path_buf()),
+        endpoint: Some(endpoint.clone()),
         ..Default::default()
     };
     RemoteClient::attach(data_dir, options).expect("attach to daemon")
@@ -82,11 +80,11 @@ fn every_frontend_operation_roundtrips_over_the_socket() {
     let _serial = serial();
     let daemon = DaemonProcess::start();
     assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
-    let client = attach_remote(daemon.socket(), daemon.dir.path());
+    let client = attach_remote(daemon.endpoint(), daemon.dir.path());
 
     // Inherent-only surface.
     assert_eq!(client.data_dir(), daemon.dir.path());
-    assert_eq!(client.socket(), daemon.socket());
+    assert_eq!(client.endpoint(), daemon.endpoint());
     assert!(!client.public_key_hex().is_empty());
     let _ = client.daemon_peer_id();
     let status = client.daemon_status().unwrap();
@@ -331,7 +329,7 @@ fn a_configured_client_floor_raises_the_effective_policy() {
          padding = \"buckets\"\n",
     ));
     assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
-    let client = attach_remote(daemon.socket(), daemon.dir.path());
+    let client = attach_remote(daemon.endpoint(), daemon.dir.path());
 
     let guild = client.create_guild("floor").unwrap();
     let view = client.policy(guild.id).unwrap();

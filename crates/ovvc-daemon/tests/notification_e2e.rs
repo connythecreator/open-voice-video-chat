@@ -12,7 +12,6 @@
 //! cargo test -p ovvc-daemon --test notification_e2e -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::process::Command;
@@ -39,16 +38,16 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let data_dir = dir.path().to_path_buf();
         let mut command = Command::new(support::BIN);
         command
             .arg("--data-dir")
             .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir)
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir)
     }
 }
 
@@ -60,7 +59,7 @@ fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) ->
 }
 
 async fn connect_client(daemon: &DaemonProcess) -> (DaemonClient, AuthorId) {
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     let connected = client
         .wait_connected(STARTUP)
         .await

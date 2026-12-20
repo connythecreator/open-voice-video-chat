@@ -16,7 +16,6 @@
 //! The default harness thread count is safe because every test holds
 //! [`serial`], which also fails a test that leaves an `ovvc-daemon` behind.
 
-#![cfg(unix)]
 #![allow(clippy::type_complexity)]
 
 use std::ffi::OsStr;
@@ -29,7 +28,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ovvc_client::{Client, direct_guild_id};
-use ovvc_ipc::{daemon_log_path, default_socket_path};
+use ovvc_ipc::{daemon_log_path, default_endpoint, endpoint_ready};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ovvc-cli");
@@ -71,9 +70,17 @@ fn untrack_daemon(pid: u32) {
 }
 
 /// Signal 0 reports whether a pid still exists (`EPERM` also means alive).
+/// There is no comparable probe on Windows, so a leaked daemon is only named
+/// in the log there.
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Fail the test if it left an `ovvc-daemon` behind, and kill it so the next
@@ -92,6 +99,7 @@ fn assert_no_live_daemons() {
     if leaked.is_empty() {
         return;
     }
+    #[cfg(unix)]
     for pid in &leaked {
         unsafe {
             libc::kill(*pid as libc::pid_t, libc::SIGKILL);
@@ -190,7 +198,17 @@ fn daemon_binary() -> PathBuf {
                 return PathBuf::from(path);
             }
             let cli = PathBuf::from(env!("CARGO_BIN_EXE_ovvc-cli"));
-            let sibling = cli.with_file_name("ovvc-daemon");
+            let name = if cfg!(windows) {
+                "ovvc-daemon.exe"
+            } else {
+                "ovvc-daemon"
+            };
+            let sibling = cli.with_file_name(name);
+            // A workspace cross-build already produced the Windows daemon next
+            // to the test binary, and cargo cannot run inside the Wine process.
+            if cfg!(windows) && sibling.is_file() {
+                return sibling;
+            }
             let status = Command::new(env!("CARGO"))
                 .args(["build", "-p", "ovvc-daemon"])
                 .status()
@@ -250,25 +268,18 @@ impl Machine {
             .spawn()
             .unwrap_or_else(|error| panic!("[{}] starting ovvc-daemon: {error}", self.label));
 
-        let socket = default_socket_path(&dir);
-        let deadline = Instant::now() + STARTUP;
-        loop {
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                track_daemon(child.id());
-                self.daemon = Some(child);
-                return;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "[{}] ovvc-daemon did not listen on {} within {STARTUP:?}",
-                    self.label,
-                    socket.display()
-                );
-            }
-            thread::sleep(Duration::from_millis(25));
+        let endpoint = default_endpoint(&dir);
+        if endpoint_ready(&endpoint, STARTUP) {
+            track_daemon(child.id());
+            self.daemon = Some(child);
+            return;
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "[{}] ovvc-daemon did not listen on {} within {STARTUP:?}",
+            self.label, endpoint
+        );
     }
 
     fn stop_daemon(&mut self) {
@@ -1147,6 +1158,7 @@ fn bad_invite_is_inline_error() {
 
 #[test]
 fn kill_and_restart_recovers() {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
 
     let _guard = serial();
@@ -1169,6 +1181,8 @@ fn kill_and_restart_recovers() {
         !status.success(),
         "chat unexpectedly exited cleanly before the simulated crash: {status:?}"
     );
+    // A Unix kill leaves a signal; Windows reports the termination code.
+    #[cfg(unix)]
     assert_eq!(status.signal(), Some(9), "expected SIGKILL, got {status:?}");
 
     // Kill the daemon too, with no graceful redb close, then start it again

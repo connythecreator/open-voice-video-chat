@@ -18,7 +18,6 @@
 //! single star is running. The same guard fails the test if its daemons are
 //! still alive when it returns.
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::time::{Duration, Instant};
@@ -76,7 +75,7 @@ fn expect<T>(result: Result<Reply, ovvc_ipc::IpcError>, want: impl Fn(&Reply) ->
 }
 
 async fn connect_client(daemon: &DaemonProcess) -> DaemonClient {
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await

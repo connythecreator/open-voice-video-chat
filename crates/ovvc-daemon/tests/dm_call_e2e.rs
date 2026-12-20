@@ -12,7 +12,6 @@
 //! cargo test -p ovvc-daemon --test dm_call_e2e -- --test-threads=1
 //! ```
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::time::{Duration, Instant};
@@ -41,9 +40,9 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start() -> Self {
         DaemonProcess::start_with_config(
-            |data_dir, socket| {
+            |data_dir, endpoint| {
                 format!(
-                    "data_dir = {:?}\nsocket = {:?}\n\
+                    "data_dir = {:?}\nendpoint = {:?}\n\
                      [audio]\n\
                      backend = \"null\"\n\
                      sample_rate = 48000\n\
@@ -52,7 +51,7 @@ impl DaemonProcess {
                      [media]\n\
                      transport = \"libp2p\"\n",
                     data_dir.display().to_string(),
-                    socket.display().to_string()
+                    endpoint.to_string()
                 )
             },
             &["--audio-test-tone-hz", TEST_TONE_HZ],
@@ -72,9 +71,9 @@ async fn connect_client(daemon: &mut DaemonProcess) -> DaemonClient {
     assert!(
         daemon.wait_for_socket(STARTUP).await,
         "daemon did not bind {}",
-        daemon.socket().display()
+        daemon.endpoint()
     );
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await

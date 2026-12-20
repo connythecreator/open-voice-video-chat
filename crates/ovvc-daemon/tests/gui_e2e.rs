@@ -16,8 +16,6 @@
 //! loopback interface and the host CPU, and the daemon spawns bind no fixed
 //! port. The guard also fails a test that leaves its daemon behind.
 
-#![cfg(unix)]
-
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -35,10 +33,10 @@ const BUDGET: Duration = Duration::from_secs(20);
 
 /// Attach a `RemoteClient` to a daemon that is already running, the way the
 /// TUI does, without letting it spawn a second daemon.
-fn attach_remote(socket: &Path, data_dir: &Path) -> ovvc_remote::RemoteClient {
+fn attach_remote(endpoint: &ovvc_ipc::Endpoint, data_dir: &Path) -> ovvc_remote::RemoteClient {
     let options = ovvc_remote::ConnectOptions {
         spawn_daemon: false,
-        socket: Some(socket.to_path_buf()),
+        endpoint: Some(endpoint.clone()),
         ..Default::default()
     };
     ovvc_remote::RemoteClient::attach(data_dir, options).expect("attach to daemon")
@@ -58,16 +56,16 @@ use support::DaemonProcess;
 impl DaemonProcess {
     fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let socket = dir.path().join("daemon.sock");
+        let endpoint = support::endpoint_for(dir.path());
         let data_dir = dir.path().to_path_buf();
         let mut command = Command::new(support::BIN);
         command
             .arg("--data-dir")
             .arg(&data_dir)
-            .arg("--socket")
-            .arg(&socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         let child = support::spawn(&mut command);
-        DaemonProcess::new(child, dir, socket, data_dir)
+        DaemonProcess::new_with_endpoint(child, dir, endpoint, data_dir)
     }
 }
 
@@ -119,7 +117,7 @@ fn gui_drives_a_real_daemon_from_connect_to_shutdown() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
 
     assert!(
@@ -268,7 +266,7 @@ fn gui_drives_a_real_daemon_from_connect_to_shutdown() {
         .expect("the daemon did not exit after ShutdownDaemon");
     assert!(status.success(), "daemon exited with {status}");
     assert!(
-        !daemon.socket().exists(),
+        daemon.endpoint_gone(),
         "the shutdown left the socket behind"
     );
 }
@@ -284,7 +282,7 @@ fn gui_takes_a_guild_online_and_shows_listen_addresses() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -366,7 +364,7 @@ fn an_idle_gui_keeps_its_presence_lease_alive() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -499,7 +497,7 @@ fn a_silent_member_is_expired_after_two_lease_windows() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -593,7 +591,7 @@ fn gui_surfaces_a_refused_join_in_the_error_strip() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -640,11 +638,11 @@ fn gui_survives_a_daemon_that_is_not_running_and_reconnects() {
     ovvc_gui::theme::install(&ctx);
 
     let dir = tempfile::tempdir().expect("temp dir");
-    let socket = dir.path().join("daemon.sock");
+    let endpoint = support::endpoint_for(dir.path());
 
     // No daemon yet: the GUI must render its offline screen instead of
     // blocking or panicking.
-    let mut bridge = Bridge::start(socket.clone(), ctx.clone());
+    let mut bridge = Bridge::start(endpoint.clone(), ctx.clone());
     let mut state = AppState::new();
     std::thread::sleep(Duration::from_millis(300));
     let _ = pump(&mut bridge, &mut state, Duration::from_millis(200), |_| {
@@ -654,7 +652,7 @@ fn gui_survives_a_daemon_that_is_not_running_and_reconnects() {
     render_frame(&ctx, &mut state);
 
     // Start the daemon against the same socket and the bridge reconnects.
-    let mut daemon = DaemonProcess::start_at(&dir, &socket);
+    let mut daemon = DaemonProcess::start_at(&dir, &endpoint);
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
         "the bridge did not reconnect to a daemon started later"
@@ -674,10 +672,10 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
     let ctx = Context::default();
     ovvc_gui::theme::install(&ctx);
     let dir = tempfile::tempdir().expect("temp dir");
-    let socket = dir.path().join("daemon.sock");
+    let endpoint = support::endpoint_for(dir.path());
 
-    let mut daemon = DaemonProcess::start_at(&dir, &socket);
-    let mut bridge = Bridge::start(socket.clone(), ctx.clone());
+    let mut daemon = DaemonProcess::start_at(&dir, &endpoint);
+    let mut bridge = Bridge::start(endpoint.clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -742,7 +740,7 @@ fn gui_reconnects_after_the_daemon_is_killed_and_restarted() {
 
     // A restarted daemon owns the same data dir and socket. The bridge must
     // reconnect on its own, without the GUI process restarting.
-    let mut daemon = DaemonProcess::start_at(&dir, &socket);
+    let mut daemon = DaemonProcess::start_at(&dir, &endpoint);
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
         "the bridge did not reconnect after the daemon restart"
@@ -799,7 +797,7 @@ fn the_daemon_refuses_an_invite_with_no_dialable_address() {
         daemon.wait_ready(BUDGET),
         "ovvc-daemon did not create its socket"
     );
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(
         pump(&mut bridge, &mut state, BUDGET, |state| state.connected),
@@ -889,7 +887,7 @@ fn a_tui_style_remote_client_holds_its_presence_lease() {
         "ovvc-daemon did not create its socket"
     );
 
-    let client = attach_remote(daemon.socket(), daemon.dir.path());
+    let client = attach_remote(daemon.endpoint(), daemon.dir.path());
     let guild = client.create_guild("tui presence").expect("guild");
     client
         .connect(
@@ -923,7 +921,7 @@ fn a_tui_style_remote_client_holds_its_presence_lease() {
     }
 
     // A second client watches the roster, the way another frontend would.
-    let observer = attach_remote(daemon.socket(), daemon.dir.path());
+    let observer = attach_remote(daemon.endpoint(), daemon.dir.path());
     let snapshot = observer
         .control_snapshot(guild.id, session)
         .expect("snapshot");
@@ -1002,7 +1000,7 @@ fn a_remote_client_receives_the_listening_event() {
         "ovvc-daemon did not create its socket"
     );
 
-    let client = attach_remote(daemon.socket(), daemon.dir.path());
+    let client = attach_remote(daemon.endpoint(), daemon.dir.path());
     let guild = client.create_guild("listen event").expect("guild");
     // Subscribe before connecting, the way a frontend does at startup.
     let mut events = client.subscribe();
@@ -1047,20 +1045,20 @@ fn a_remote_client_receives_the_listening_event() {
 }
 
 impl DaemonProcess {
-    fn start_at(dir: &TempDir, socket: &Path) -> Self {
+    fn start_at(dir: &TempDir, endpoint: &ovvc_ipc::Endpoint) -> Self {
         let mut command = Command::new(BIN);
         command
             .arg("--data-dir")
             .arg(dir.path())
-            .arg("--socket")
-            .arg(socket);
+            .arg("--endpoint")
+            .arg(endpoint.to_string());
         let child = support::spawn(&mut command);
-        DaemonProcess::new(
+        DaemonProcess::new_with_endpoint(
             child,
             // The caller owns the real directory; this empty one only owns
             // the process's temporary files.
             tempfile::tempdir().expect("temp dir"),
-            socket.to_path_buf(),
+            endpoint.clone(),
             dir.path().to_path_buf(),
         )
     }
@@ -1071,11 +1069,11 @@ fn two_frontends_do_not_overwrite_each_others_settings() {
     let _guard = serial();
     let daemon = DaemonProcess::start();
     assert!(daemon.wait_ready(BUDGET), "the daemon did not start");
-    let socket = daemon.socket().to_path_buf();
+    let endpoint = daemon.endpoint().clone();
     let data_dir = daemon.dir.path().to_path_buf();
     // Two independent sockets, the way the GUI and the TUI attach at once.
-    let gui = attach_remote(&socket, &data_dir);
-    let tui = attach_remote(&socket, &data_dir);
+    let gui = attach_remote(&endpoint, &data_dir);
+    let tui = attach_remote(&endpoint, &data_dir);
 
     let guild = gui.create_guild("Settings").expect("create guild");
     let channel = gui.default_channel(guild.id).expect("default channel");
@@ -1131,14 +1129,14 @@ fn the_gui_bridge_stages_sends_and_fetches_an_attachment() {
     let _guard = serial();
     let daemon = DaemonProcess::start();
     assert!(daemon.wait_ready(BUDGET), "the daemon did not start");
-    let socket = daemon.socket().to_path_buf();
+    let endpoint = daemon.endpoint().clone();
     let data_dir = daemon.dir.path().to_path_buf();
-    let remote = attach_remote(&socket, &data_dir);
+    let remote = attach_remote(&endpoint, &data_dir);
     let guild = remote.create_guild("Attachments").expect("create guild");
     let channel = remote.default_channel(guild.id).expect("default channel");
 
     let cache = daemon.dir.path().join("cache");
-    let mut bridge = Bridge::start_with_cache(socket, Context::default(), cache.clone());
+    let mut bridge = Bridge::start_with_cache(endpoint, Context::default(), cache.clone());
     let mut state = AppState::new();
 
     let source = daemon.dir.path().join("recipe.txt");
@@ -1261,7 +1259,7 @@ fn gui_bridge_covers_organisation_profiles_search_and_read_state() {
 
     let mut daemon = DaemonProcess::start();
     assert!(daemon.wait_ready(BUDGET), "daemon did not become ready");
-    let mut bridge = Bridge::start(daemon.socket().to_path_buf(), ctx.clone());
+    let mut bridge = Bridge::start(daemon.endpoint().clone(), ctx.clone());
     let mut state = AppState::new();
     assert!(pump(&mut bridge, &mut state, BUDGET, |state| state.connected));
 

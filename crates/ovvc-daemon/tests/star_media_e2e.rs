@@ -23,7 +23,6 @@
 //! assume a single star is running. The same guard fails the test if its
 //! daemons are still alive when it returns.
 
-#![cfg(unix)]
 #![allow(clippy::await_holding_lock)]
 
 use std::time::{Duration, Instant};
@@ -110,9 +109,9 @@ async fn connect_client(daemon: &mut DaemonProcess) -> DaemonClient {
     assert!(
         daemon.wait_for_socket(STARTUP).await,
         "daemon did not bind {}",
-        daemon.socket().display()
+        daemon.endpoint()
     );
-    let client = DaemonClient::new(daemon.socket());
+    let client = DaemonClient::new(daemon.endpoint().clone());
     client
         .wait_connected(STARTUP)
         .await

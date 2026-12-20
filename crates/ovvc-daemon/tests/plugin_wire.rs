@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use ovvc_core::{AuthorId, ChannelId, EventId, EventKind, GuildId};
-use ovvc_ipc::{DaemonClient, DaemonEvent, IpcError, NetworkOptionsDto, Op, Reply};
+use ovvc_ipc::{DaemonClient, DaemonEvent, Endpoint, IpcError, NetworkOptionsDto, Op, Reply};
 use ovvc_plugin::{Capability, PluginManifest, SignedManifest};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -104,7 +104,7 @@ fn write_plugin(
 /// Config text with one plugin directory and a local policy floor.
 fn plugin_config(
     data_dir: &Path,
-    socket: &Path,
+    endpoint: &Endpoint,
     dirs: &[PathBuf],
     signer: Option<&SigningKey>,
     capabilities: &[Capability],
@@ -126,7 +126,7 @@ fn plugin_config(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "data_dir = {:?}\nsocket = {:?}\n\
+        "data_dir = {:?}\nendpoint = {:?}\n\
          [plugins]\n\
          policy = \"signed-allowlist\"\n\
          dirs = [{dirs}]\n\
@@ -134,7 +134,7 @@ fn plugin_config(
          allowed_capabilities = [{capabilities}]\n\
          hook_timeout_ms = {timeout_ms}\n",
         data_dir.display().to_string(),
-        socket.display().to_string(),
+        endpoint.to_string(),
     )
 }
 
@@ -249,11 +249,11 @@ async fn shutdown(daemon: &mut DaemonProcess, client: &DaemonClient) {
 async fn a_stock_daemon_posts_slash_text_as_before() {
     let _guard = serial();
     let mut daemon = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             format!(
-                "data_dir = {:?}\nsocket = {:?}\n",
+                "data_dir = {:?}\nendpoint = {:?}\n",
                 data_dir.display().to_string(),
-                socket.display().to_string()
+                endpoint.to_string()
             )
         },
         &[],
@@ -292,10 +292,10 @@ async fn a_signed_plugin_reacts_as_the_invoking_author_and_writes_no_message() {
     );
 
     let mut daemon = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             plugin_config(
                 data_dir,
-                socket,
+                endpoint,
                 std::slice::from_ref(&dir),
                 Some(&signer),
                 &[Capability::ReadMessages],
@@ -395,10 +395,10 @@ async fn a_plugin_without_the_capability_cannot_react() {
     let dir = write_plugin(plugins.path(), "bare", &[], REPLY_FAST, &signer, true);
 
     let mut daemon = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             plugin_config(
                 data_dir,
-                socket,
+                endpoint,
                 std::slice::from_ref(&dir),
                 Some(&signer),
                 &[Capability::ReadMessages],
@@ -455,10 +455,10 @@ async fn unsigned_refusal_is_unknown_and_the_daemon_stays_responsive() {
         false,
     );
     let mut daemon = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             plugin_config(
                 data_dir,
-                socket,
+                endpoint,
                 std::slice::from_ref(&dir),
                 Some(&signer),
                 &[Capability::ReadMessages],
@@ -509,10 +509,10 @@ async fn a_sleeping_plugin_times_out_without_blocking_the_post_path() {
         true,
     );
     let mut daemon = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             plugin_config(
                 data_dir,
-                socket,
+                endpoint,
                 std::slice::from_ref(&dir),
                 Some(&signer),
                 &[Capability::ReadMessages],
@@ -603,10 +603,10 @@ async fn a_notification_rule_only_changes_the_local_decision() {
     );
 
     let mut daemon_a = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             plugin_config(
                 data_dir,
-                socket,
+                endpoint,
                 std::slice::from_ref(&dir),
                 Some(&signer),
                 &[Capability::ReadMessages],
@@ -617,11 +617,11 @@ async fn a_notification_rule_only_changes_the_local_decision() {
         false,
     );
     let mut daemon_b = DaemonProcess::start_with_config(
-        |data_dir, socket| {
+        |data_dir, endpoint| {
             format!(
-                "data_dir = {:?}\nsocket = {:?}\n",
+                "data_dir = {:?}\nendpoint = {:?}\n",
                 data_dir.display().to_string(),
-                socket.display().to_string()
+                endpoint.to_string()
             )
         },
         &[],
