@@ -61,6 +61,15 @@ require() {
     fi
 }
 
+# Stop the current prefix's wineserver, releasing handles left by children.
+kill_wineserver() {
+    if command -v wineserver >/dev/null 2>&1; then
+        wineserver -k >/dev/null 2>&1 || true
+    elif [[ -x /usr/lib/x86_64-linux-gnu/wine/wineserver ]]; then
+        /usr/lib/x86_64-linux-gnu/wine/wineserver -k >/dev/null 2>&1 || true
+    fi
+}
+
 FAILURES=0
 
 record() {
@@ -283,6 +292,11 @@ PY
     while IFS=$'\t' read -r package name executable; do
         [[ -z "$package" ]] && continue
         local log="$TESTS/${package}-${name}.log"
+        # Each binary owns its daemons and endpoints. Killing the prefix's
+        # wineserver between binaries releases any handle a crashed or leaked
+        # child left behind, so one suite cannot wedge the next.
+        kill_wineserver
+        sleep 1
         timeout "$limit" wine "$executable" --test-threads=1 > "$log" 2>&1
         local rc=$?
         local result
@@ -410,11 +424,7 @@ installer() {
         wait "$gui" 2>/dev/null
         # The wine loader exits before the window and its daemon do; stop the
         # prefix so the installed executable is not held open by the uninstall.
-        if command -v wineserver >/dev/null 2>&1; then
-            wineserver -k >/dev/null 2>&1
-        elif [[ -x /usr/lib/x86_64-linux-gnu/wine/wineserver ]]; then
-            /usr/lib/x86_64-linux-gnu/wine/wineserver -k >/dev/null 2>&1
-        fi
+        kill_wineserver
         sleep 2
         if [[ -s "$LOGS/gui-setup.png" ]]; then
             say "stage 5 installer: GUI screenshot $LOGS/gui-setup.png"
