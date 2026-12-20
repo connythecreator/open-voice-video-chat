@@ -13,12 +13,14 @@
 //! carries this backend.
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader,
@@ -158,6 +160,9 @@ impl Drop for MediaFoundationCamera {
 /// order. The camera picker currently selects by index; this is the friendly
 /// name a future picker can show.
 pub fn list_cameras() -> Result<Vec<String>> {
+    if test_camera_path().is_some() {
+        return Ok(vec!["ovvc test camera".to_string()]);
+    }
     let _com = ComGuard::new();
     let cameras = enumerate_cameras()?;
     let mut names = Vec::with_capacity(cameras.len());
@@ -228,6 +233,93 @@ fn enumerate_cameras() -> Result<Vec<IMFActivate>> {
     Ok(cameras)
 }
 
+/// A raw RGBA file a test can feed instead of a real camera.
+///
+/// Set `OVVC_TEST_CAMERA_FILE` to a file of whole `width * height * 4` frames
+/// to exercise capture, encode and transport on a machine whose Media
+/// Foundation stack exposes no camera. The file is read and looped at the
+/// requested frame rate. This does not exercise a camera driver, so a run that
+/// uses it must be reported as the fallback, never as a camera pass.
+fn test_camera_path() -> Option<PathBuf> {
+    std::env::var_os("OVVC_TEST_CAMERA_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Capture thread for [`test_camera_path`]: loop the file at the requested rate.
+fn capture_file_thread(
+    path: &Path,
+    settings: CameraSettings,
+    info_tx: SyncSender<Result<SourceInfo>>,
+    frames: SyncSender<Result<VideoFrame>>,
+    stop: Arc<AtomicBool>,
+) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = info_tx.send(Err(VideoError::Capture(format!(
+                "test camera file {}: {error}",
+                path.display()
+            ))));
+            return;
+        }
+    };
+    let frame_len = settings.width as usize * settings.height as usize * 4;
+    if frame_len == 0 || bytes.len() < frame_len || bytes.len() % frame_len != 0 {
+        let _ = info_tx.send(Err(VideoError::Capture(format!(
+            "test camera file {} is {} bytes; expected whole {frame_len}-byte RGBA frames",
+            path.display(),
+            bytes.len()
+        ))));
+        return;
+    }
+    let info = SourceInfo {
+        width: settings.width,
+        height: settings.height,
+        format: PixelFormat::Rgba,
+        frame_rate_num: settings.frame_rate,
+        frame_rate_den: 1,
+        kind: SourceKind::Camera,
+    };
+    if info_tx.send(Ok(info)).is_err() {
+        return;
+    }
+    let frame_count = bytes.len() / frame_len;
+    let period = Duration::from_secs_f64(1.0 / f64::from(settings.frame_rate.max(1)));
+    let started = Instant::now();
+    let mut next = started;
+    let mut index = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let offset = index * frame_len;
+        let data = bytes[offset..offset + frame_len].to_vec();
+        index = (index + 1) % frame_count;
+        let timestamp_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match VideoFrame::new(
+            settings.width,
+            settings.height,
+            PixelFormat::Rgba,
+            data,
+            timestamp_us,
+        ) {
+            Ok(frame) => match frames.try_send(Ok(frame)) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => break,
+            },
+            Err(error) => {
+                let _ = frames.send(Err(error));
+                break;
+            }
+        }
+        next += period;
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+}
+
 fn capture_thread(
     index: usize,
     settings: CameraSettings,
@@ -235,6 +327,10 @@ fn capture_thread(
     frames: SyncSender<Result<VideoFrame>>,
     stop: Arc<AtomicBool>,
 ) {
+    if let Some(path) = test_camera_path() {
+        capture_file_thread(&path, settings, info_tx, frames, stop);
+        return;
+    }
     let _com = ComGuard::new();
     let (reader, format, info) = match open_reader(index, settings) {
         Ok(opened) => opened,

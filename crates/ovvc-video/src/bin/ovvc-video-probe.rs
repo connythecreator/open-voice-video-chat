@@ -318,7 +318,18 @@ fn list_formats(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+#[cfg(windows)]
+fn list_formats(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    for (index, name) in ovvc_video::media_foundation::list_cameras()?
+        .into_iter()
+        .enumerate()
+    {
+        println!("camera {index} {name}");
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(all(target_os = "linux", feature = "v4l2"))))]
 fn list_formats(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Err(
         "this build has no camera backend; rebuild with --features v4l2"
@@ -355,7 +366,18 @@ fn open_source(args: &Args) -> Result<Box<dyn VideoSource>, Box<dyn std::error::
             return Ok(Box::new(ovvc_video::V4l2Camera::open(index)?));
         }
     }
-    #[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+    #[cfg(windows)]
+    {
+        if let Some(index) = args.camera {
+            return Ok(Box::new(ovvc_video::MediaFoundationCamera::open(index)?));
+        }
+        if args.device.is_some() {
+            return Err("--device is the V4L2 path; use --camera on Windows"
+                .to_string()
+                .into());
+        }
+    }
+    #[cfg(all(not(windows), not(all(target_os = "linux", feature = "v4l2"))))]
     {
         if args.camera.is_some() || args.device.is_some() {
             return Err(
