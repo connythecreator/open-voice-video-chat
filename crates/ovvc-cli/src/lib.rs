@@ -618,12 +618,17 @@ where
             // so every subcommand sees the same data directory and socket.
             let loaded = load_effective_config(&globals)?;
             let data_dir = resolve_data_dir(&globals, &loaded.config)?;
+            // An explicit flag wins over the file, and both win over a socket.
+            let endpoint = match endpoint_override(globals.endpoint.as_deref())? {
+                Some(endpoint) => Some(endpoint),
+                None => config_endpoint(&loaded.config)?,
+            };
             let session = Session::new(
                 data_dir,
                 &loaded.config,
                 globals.config.clone(),
                 globals.profile.clone(),
-                endpoint_override(globals.endpoint.as_deref())?,
+                endpoint,
                 globals.low_bandwidth,
             );
             run_command(&session, command)
@@ -1398,6 +1403,7 @@ impl Globals {
             profile: self.profile.clone(),
             data_dir: self.data_dir.clone(),
             socket: self.socket.clone(),
+            endpoint: self.endpoint.clone(),
             theme: None,
         }
     }
@@ -1482,6 +1488,18 @@ fn endpoint_override(raw: Option<&str>) -> Result<Option<Endpoint>> {
             .with_context(|| format!("parsing --endpoint {raw:?}"))
     })
     .transpose()
+}
+
+/// Parse the `endpoint` key from the merged configuration.
+fn config_endpoint(config: &Config) -> Result<Option<Endpoint>> {
+    config
+        .endpoint
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<Endpoint>()
+                .with_context(|| format!("parsing config endpoint {raw:?}"))
+        })
+        .transpose()
 }
 
 /// The one control choice shared by every command that attaches.

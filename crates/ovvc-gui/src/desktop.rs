@@ -145,6 +145,7 @@ where
     let data_from = ovvc_core::data_format::read(&data_dir).ok().flatten();
     let endpoint = ovvc_frontend::setup::endpoint(
         args.endpoint.as_deref(),
+        config.endpoint.as_deref(),
         config.socket.as_deref(),
         &data_dir,
     )?;
