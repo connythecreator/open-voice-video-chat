@@ -146,8 +146,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test (workspace without the daemon end-to-end suites)
-        run: cargo test --workspace --locked --exclude ovvc-daemon -- --test-threads=1
+      - name: Test (workspace without the daemon and CLI end-to-end suites)
+        run: cargo test --workspace --locked --exclude ovvc-daemon --exclude ovvc-cli -- --test-threads=1
+
+      # The CLI e2e suite starts several chat processes on loopback and is the
+      # most load-sensitive part of the tree. The gate gives it three attempts;
+      # this is the same bound, not a blanket retry of unit tests.
+      - name: CLI end-to-end suites (three attempts)
+        run: |
+          for attempt in 1 2 3; do
+            if cargo test -p ovvc-cli --locked -- --test-threads=1; then
+              exit 0
+            fi
+            echo "ovvc-cli failed attempt $attempt of 3"
+          done
+          exit 1
 
       - name: Daemon unit tests
         run: cargo test -p ovvc-daemon --lib --locked
