@@ -233,6 +233,22 @@ impl DaemonProcess {
         DaemonProcess::new_with_endpoint(child, root.temp, endpoint, root.data)
     }
 
+    /// Start a daemon with the default configuration under a fresh isolated
+    /// root, on the transport this target uses (a Unix socket or a named pipe).
+    pub fn start_isolated() -> Self {
+        let root = root();
+        let endpoint = test_endpoint(&root.run);
+        let mut command = Command::new(BIN);
+        command.arg("--data-dir").arg(&root.data);
+        #[cfg(unix)]
+        command.arg("--socket").arg(root.run.join("daemon.sock"));
+        #[cfg(not(unix))]
+        command.arg("--endpoint").arg(endpoint.to_string());
+        isolate(&mut command, root.temp.path());
+        let child = spawn_captured(&mut command);
+        Self::new_with_endpoint(child, root.temp, endpoint, root.data)
+    }
+
     #[cfg(unix)]
     pub fn socket(&self) -> &Path {
         &self.socket
