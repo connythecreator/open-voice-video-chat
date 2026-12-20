@@ -56,7 +56,9 @@ your keys.
 ## Status
 
 ovvc 0.5 is an alpha. Linux is the tested platform; Windows support is in
-progress. Features and interfaces can still change during the alpha.
+progress. Features and interfaces can still change. A few controls are still
+being finished: an indefinite ban has no unban action yet, and the policy views
+are read-only.
 
 ## Learn more
 
