@@ -15,6 +15,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The daemon end-to-end suites run several nodes on loopback. Without this
+  # the own-host dial policy refuses them and every suite times out connecting.
+  OVVC_NET_ALLOW_LOCAL: "1"
 
 jobs:
   linux:
