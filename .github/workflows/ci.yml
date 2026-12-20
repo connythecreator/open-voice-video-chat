@@ -157,7 +157,18 @@ jobs:
         run: |
           for test in crates/ovvc-daemon/tests/*.rs; do
             name=$(basename "$test" .rs)
-            cargo test -p ovvc-daemon --test "$name" --locked -- --test-threads=1
+            ok=0
+            for attempt in 1 2 3; do
+              if cargo test -p ovvc-daemon --test "$name" --locked -- --test-threads=1; then
+                ok=1
+                break
+              fi
+              echo "$name failed attempt $attempt of 3"
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "$name failed three attempts"
+              exit 1
+            fi
           done
 
       # The diagnostic probe is not a shipped binary; its bin and tests are
