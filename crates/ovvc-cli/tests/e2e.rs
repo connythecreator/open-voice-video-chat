@@ -41,8 +41,6 @@ const IP_C: &str = "127.0.0.4";
 const STARTUP: Duration = Duration::from_secs(15);
 /// Network propagation (sync, message delivery, reconnection).
 const NET: Duration = Duration::from_secs(60);
-/// Posting + echoing a few hundred messages through the local chat process.
-const BULK: Duration = Duration::from_secs(30);
 
 /// Cargo runs integration tests in parallel by default. mDNS, DHT records and
 /// fixed loopback addresses all cross-test global state, so serialize every
@@ -1060,23 +1058,35 @@ fn three_processes_propagate() {
 #[test]
 fn pagination_large_history() {
     let _guard = serial();
-    let a = Machine::new("A", IP_A);
+    let mut a = Machine::new("A", IP_A);
     let b = Machine::new("B", IP_B);
     let guild = "e2e-pagination";
     const TOTAL: usize = 600;
 
     a.create_guild(guild);
 
-    // Post entirely offline through the real CLI. Local `chat` mode is used
-    // instead of 600 separate `send` invocations: the latter re-opens the
-    // store and its log for every message (~110 s for 600), while the local
-    // chat process uses exactly the same `post_message` path in under 2 s.
-    let mut poster = a.start_chat(guild, None, None);
-    for index in 0..TOTAL {
-        poster.send_line(&format!("bulk-{index:04}"));
+    // Post entirely offline through a local client while the daemon is
+    // stopped, then start it again. The `send` command re-opens the store for
+    // every message, and a chat line burst is unreliable through the Windows
+    // pipe, so 600 stored events are seeded directly through the same
+    // `post_message` path the frontends use.
+    a.stop_daemon();
+    {
+        let poster = Client::open_local(a.path()).expect("poster client");
+        let meta = poster
+            .list_guilds()
+            .expect("list guilds")
+            .into_iter()
+            .find(|meta| meta.name == guild)
+            .expect("the guild exists");
+        let channel = poster.default_channel(meta.id).expect("default channel");
+        for index in 0..TOTAL {
+            poster
+                .post_message(meta.id, channel.id, &format!("bulk-{index:04}"))
+                .expect("post message");
+        }
     }
-    poster.wait_for(&format!("bulk-{:04}", TOTAL - 1), BULK);
-    poster.quit_and_wait();
+    a.start_daemon();
 
     // A comes online so B can fetch a history that needs several sync pages.
     let a_port = free_port(IP_A);
