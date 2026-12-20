@@ -188,7 +188,11 @@ for node in json.load(sys.stdin):
 prepare_camera() {
     # Wine's Media Foundation does not enumerate the host camera on this
     # machine, so the gate feeds a raw RGBA file through the test camera source.
-    # v4l2loopback is still probed and recorded for the native path.
+    # v4l2loopback is still probed and recorded for the native path. These
+    # variables are scoped here so the native Linux test run keeps its own
+    # camera expectations.
+    export OVVC_TEST_CAMERA=1
+    export OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba"
     if ! require ffmpeg; then
         say "stage 3 camera: ffmpeg missing; camera checks will be skipped"
         record camera skip "ffmpeg missing"
@@ -452,8 +456,6 @@ export WINEDEBUG=-all
 export OVVC_NET_ALLOW_LOCAL=1
 export PULSE_SINK=ovvc_out
 export PULSE_SOURCE=ovvc_out.monitor
-export OVVC_TEST_CAMERA=1
-export OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba"
 
 if [[ "$STAGE" == all || "$STAGE" == linux ]]; then
     linux_gate
