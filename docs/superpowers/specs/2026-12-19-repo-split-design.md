@@ -300,6 +300,7 @@ the same ed25519 key.
 ```
 ovvc-server serve --config <path>
 ovvc-server guild create --bundle <dir> --expect-head <event-id>
+ovvc-server guild head --bundle <dir>
 ovvc-server guild list
 ovvc-server guild import --guild <id> --bundle <dir> --expect-head <event-id> [--from <multiaddr>]
 ovvc-server identity show
