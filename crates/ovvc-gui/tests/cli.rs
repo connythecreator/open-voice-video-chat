@@ -29,12 +29,15 @@ impl Fixture {
     }
 
     fn write_config(&self, data_dir: &Path, socket: &Path) {
+        // TOML basic strings treat a backslash as an escape, so a Windows path
+        // has to be escaped before it is written.
+        let quote = |path: &Path| path.display().to_string().replace('\\', "\\\\");
         std::fs::write(
             self.config_dir.join("config.toml"),
             format!(
                 "data_dir = \"{}\"\nsocket = \"{}\"\n",
-                data_dir.display(),
-                socket.display()
+                quote(data_dir),
+                quote(socket)
             ),
         )
         .expect("write config");
