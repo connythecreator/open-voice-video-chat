@@ -56,7 +56,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SCENARIO_DIR = REPO / "scripts" / "ui-e2e"
-DEFAULT_REAL_OUT = Path("/tmp/opencode/ui-e2e-real")
+DEFAULT_REAL_OUT = Path("/tmp/ovvc/ui-e2e-real")
 
 
 # ---------------------------------------------------------------------------

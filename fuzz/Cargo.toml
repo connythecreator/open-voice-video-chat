@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 base64 = "0.22"
-egui = "0.37"
+egui = "0.38"
 libfuzzer-sys = "0.4"
 ovvc-audio = { path = "../crates/ovvc-audio" }
 ovvc-core = { path = "../../ovvc-utils/crates/ovvc-core" }

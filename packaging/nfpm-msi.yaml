@@ -31,10 +31,10 @@ msi:
   per_user: true
   minimal_ui: true
   # The Rust binary carries no VERSIONINFO resource. nFPM 2.49 refuses an MSI
-  # without one, so name the file version here. Keep it in step with the
-  # release version; the fourth field is the nFPM build number.
+  # without one, so the release workflow supplies the numeric file version
+  # (the product version's first three fields plus a build number).
   file_versions:
-    /ovvc.exe: "0.5.0.1"
+    /ovvc.exe: "${NFPM_FILE_VERSION}"
   upgrade:
     allow_same_version: true
     downgrade_error_message: A newer version of OVVC is already installed.

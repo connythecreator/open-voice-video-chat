@@ -22,7 +22,7 @@
 #   REMOTE_DIR   staged binaries      (default ~/ovvc-lan)
 #   GUILD        commune name         (default physical-voice)
 #   CHANNEL      voice channel name   (default standup)
-#   OUT_DIR      evidence directory   (default /tmp/opencode/physical/<run-id>)
+#   OUT_DIR      evidence directory   (default /tmp/ovvc/physical/<run-id>)
 #
 # Exit codes: 0 both phases passed, 2 Phase 1 failed, 3 Phase 2 failed,
 # 4 environment/staging failure.
@@ -47,8 +47,8 @@ PHASE="${PHASE:-all}"
 WAIT_SECS="${WAIT_SECS:-90}"
 
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
-WORK="${WORK:-/tmp/opencode/physical/run-$RUN_ID}"
-OUT_DIR="${OUT_DIR:-/tmp/opencode/physical/$RUN_ID}"
+WORK="${WORK:-/tmp/ovvc/physical/run-$RUN_ID}"
+OUT_DIR="${OUT_DIR:-/tmp/ovvc/physical/$RUN_ID}"
 PC_DIR="$WORK/pc"
 PC_SOCK="$PC_DIR/daemon.sock"
 PC_CONFIG="$WORK/pc.toml"

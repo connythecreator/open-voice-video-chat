@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 DISPLAY_NUMBER="${OVVC_UI_DISPLAY:-:0}"
-OUT="${OVVC_UI_E2E_OUT:-/tmp/opencode/ui-e2e-real}"
+OUT="${OVVC_UI_E2E_OUT:-/tmp/ovvc/ui-e2e-real}"
 APP="${OVVC_GUI_BIN:-$ROOT/target/debug/ovvc}"
 SESSION_BUS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
 

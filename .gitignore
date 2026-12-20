@@ -31,7 +31,6 @@
 LOCAL-NOTES.md
 
 # Agent and editor state, plus throwaway test output.
-/.claude/
 /.agent/
 /.agents/
 /.codex/
@@ -63,7 +62,6 @@ __pycache__/
 /*-screenshot.png
 
 # Local working directories and editor scratch.
-/.superpowers/
 
 # manual dev runner state
 .dev-run/

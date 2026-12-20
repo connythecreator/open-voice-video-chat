@@ -14,9 +14,9 @@
 # The generated PNG/RGBA/ARGB files are committed, so a normal `cargo build`
 # does not need this tool; only a regeneration does.
 #
-#   python3 -m venv /tmp/opencode/svgvenv
-#   /tmp/opencode/svgvenv/bin/pip install cairosvg
-#   OVVC_SVG_PYTHON=/tmp/opencode/svgvenv/bin/python scripts/gen-brand-icons.sh
+#   python3 -m venv /tmp/ovvc/svgvenv
+#   /tmp/ovvc/svgvenv/bin/pip install cairosvg
+#   OVVC_SVG_PYTHON=/tmp/ovvc/svgvenv/bin/python scripts/gen-brand-icons.sh
 
 set -euo pipefail
 
@@ -33,14 +33,14 @@ APP_SVG="$BRAND/ovvc-bracket-prompt.svg"
 
 PY="${OVVC_SVG_PYTHON:-python3}"
 if ! "$PY" -c 'import cairosvg' >/dev/null 2>&1; then
-    if [[ -x /tmp/opencode/svgvenv/bin/python ]] &&
-       /tmp/opencode/svgvenv/bin/python -c 'import cairosvg' >/dev/null 2>&1; then
-        PY=/tmp/opencode/svgvenv/bin/python
+    if [[ -x /tmp/ovvc/svgvenv/bin/python ]] &&
+       /tmp/ovvc/svgvenv/bin/python -c 'import cairosvg' >/dev/null 2>&1; then
+        PY=/tmp/ovvc/svgvenv/bin/python
     else
         echo "cairosvg is required to rasterise the brand SVGs:" >&2
-        echo "  python3 -m venv /tmp/opencode/svgvenv" >&2
-        echo "  /tmp/opencode/svgvenv/bin/pip install cairosvg" >&2
-        echo "  OVVC_SVG_PYTHON=/tmp/opencode/svgvenv/bin/python $0" >&2
+        echo "  python3 -m venv /tmp/ovvc/svgvenv" >&2
+        echo "  /tmp/ovvc/svgvenv/bin/pip install cairosvg" >&2
+        echo "  OVVC_SVG_PYTHON=/tmp/ovvc/svgvenv/bin/python $0" >&2
         exit 1
     fi
 fi

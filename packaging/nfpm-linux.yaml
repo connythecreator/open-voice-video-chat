@@ -1,0 +1,128 @@
+# nFPM configuration for the Linux packages (.deb, .rpm and Arch Linux).
+#
+# The release workflow sets NFPM_VERSION from the release tag before running:
+#   nfpm package -f packaging/nfpm-linux.yaml -p deb       --target dist/ovvc_<version>_amd64.deb
+#   nfpm package -f packaging/nfpm-linux.yaml -p rpm       --target dist/ovvc-<version>-1.x86_64.rpm
+#   nfpm package -f packaging/nfpm-linux.yaml -p archlinux --target dist/ovvc-<version>-1-x86_64.pkg.tar.zst
+#
+# The binary and the five entry-point symlinks are installed to /usr/bin, with
+# the desktop entry, the hicolor icons and the per-user systemd unit. The
+# package version is semver; nFPM molds the pre-release suffix for each
+# packager.
+name: ovvc
+arch: amd64
+platform: linux
+version: ${NFPM_VERSION}
+release: 1
+# The release workflow supplies a packager-appropriate version: Debian/RPM use
+# 0.5.0~alpha.1, Arch Linux uses 0.5.0.alpha.1. Keep the string as given.
+version_schema: none
+section: net
+priority: optional
+maintainer: OVVC maintainers <connythecreator@users.noreply.github.com>
+description: |
+  Peer-to-peer, end-to-end encrypted text, voice and video chat.
+  Every commune is a signed append-only log that members replicate directly.
+  No central account, hosted message store or telemetry.
+vendor: OVVC
+homepage: https://github.com/connythecreator/open-voice-video-chat
+license: GPL-3.0-only
+
+contents:
+  - src: target/release/ovvc
+    dst: /usr/bin/ovvc
+    file_info:
+      mode: 0755
+  - src: /usr/bin/ovvc
+    dst: /usr/bin/ovvc-gui
+    type: symlink
+  - src: /usr/bin/ovvc
+    dst: /usr/bin/ovvc-daemon
+    type: symlink
+  - src: /usr/bin/ovvc
+    dst: /usr/bin/ovvc-tui
+    type: symlink
+  - src: /usr/bin/ovvc
+    dst: /usr/bin/ovvc-irc
+    type: symlink
+  - src: /usr/bin/ovvc
+    dst: /usr/bin/ovvc-cli
+    type: symlink
+
+  - src: packaging/ovvc.desktop
+    dst: /usr/share/applications/ovvc.desktop
+    file_info:
+      mode: 0644
+  - src: packaging/ovvc-daemon.service
+    dst: /usr/lib/systemd/user/ovvc-daemon.service
+    file_info:
+      mode: 0644
+
+  - src: packaging/icons/ovvc-16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/ovvc.png
+  - src: packaging/icons/ovvc-24.png
+    dst: /usr/share/icons/hicolor/24x24/apps/ovvc.png
+  - src: packaging/icons/ovvc-32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/ovvc.png
+  - src: packaging/icons/ovvc-48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/ovvc.png
+  - src: packaging/icons/ovvc-64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/ovvc.png
+  - src: packaging/icons/ovvc-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/ovvc.png
+  - src: packaging/icons/ovvc-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/ovvc.png
+  - src: packaging/icons/ovvc-512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/ovvc.png
+  - src: packaging/icons/ovvc.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/ovvc.svg
+
+  - src: LICENSE
+    dst: /usr/share/doc/ovvc/LICENSE
+  - src: LICENSES/MIT.txt
+    dst: /usr/share/doc/ovvc/LICENSES/MIT.txt
+  - src: LICENSES/Apache-2.0.txt
+    dst: /usr/share/doc/ovvc/LICENSES/Apache-2.0.txt
+
+overrides:
+  deb:
+    depends:
+      - libx11-6
+      - libxcursor1
+      - libxi6
+      - libxrandr2
+      - libxkbcommon0
+      - libwayland-client0
+      - libegl1
+      - libgl1
+      - libvulkan1
+      - libasound2
+      - libdbus-1-3
+      - libxcb1
+  rpm:
+    depends:
+      - libX11
+      - libXcursor
+      - libXi
+      - libXrandr
+      - libxkbcommon
+      - wayland-libs-client
+      - mesa-libEGL
+      - mesa-libGL
+      - vulkan-loader
+      - alsa-lib
+      - dbus-libs
+      - libxcb
+  archlinux:
+    depends:
+      - libx11
+      - libxcursor
+      - libxi
+      - libxrandr
+      - libxkbcommon
+      - wayland
+      - libglvnd
+      - vulkan-icd-loader
+      - alsa-lib
+      - dbus
+      - libxcb
