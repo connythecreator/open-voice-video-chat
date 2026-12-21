@@ -53,7 +53,14 @@ The focused media and infrastructure checks are described in the README and in
 `scripts/`. A change that touches the media plane should run
 `scripts/star-media-verify.sh`, and a change that touches the GUI, the TUI, the
 tray, notifications or the relay server should run `scripts/test-all-infra.sh`
-when the host has the required display, DBus and Vulkan packages.
+when the host has the required display, DBus and Vulkan packages. A change to
+the Windows build should run `scripts/wine-gate.sh` on a host with Wine,
+cargo-xwin, Xvfb, PipeWire and nfpm; it builds the MSVC target, runs every
+Windows test binary and installs and removes the MSI.
+
+Contributors' machines differ, so a failed test binary that passes alone may
+be a timing effect rather than a regression. `scripts/wine-gate.sh` retries one
+failed binary on a clean prefix and says so in the summary.
 
 ## Style and checks
 

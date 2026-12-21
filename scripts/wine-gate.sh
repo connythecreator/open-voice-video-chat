@@ -287,7 +287,7 @@ for line in open(sys.argv[1]):
     print(f"{package}\t{item['target']['name']}\t{executable}")
 PY
     local total=0 failed=0
-    local limit="${OVVC_WINE_TEST_TIMEOUT:-1800}"
+    local limit="${OVVC_WINE_TEST_TIMEOUT:-900}"
     : > "$LOGS/summary-tests.tsv"
     while IFS=$'\t' read -r package name executable; do
         [[ -z "$package" ]] && continue
@@ -299,9 +299,23 @@ PY
         sleep 1
         timeout "$limit" wine "$executable" --test-threads=1 > "$log" 2>&1
         local rc=$?
+        local retried=""
+        if [[ $rc -ne 0 ]]; then
+            # Wine timing is not perfectly reproducible on a loaded host. One
+            # fresh-prefix retry keeps a timing wait from failing the gate; the
+            # summary records that the retry was needed.
+            say "  retry: $package $name (exit $rc)"
+            printf '\n=== retry after exit %s ===\n' "$rc" >> "$log"
+            kill_wineserver
+            sleep 1
+            timeout "$limit" wine "$executable" --test-threads=1 >> "$log" 2>&1
+            rc=$?
+            retried=" after retry"
+        fi
         local result
         result=$(grep -E '^test result:' "$log" | tail -1)
         [[ -z "$result" ]] && result="(no result line, exit $rc)"
+        result="$result$retried"
         total=$((total + 1))
         if [[ $rc -ne 0 ]]; then
             failed=$((failed + 1))

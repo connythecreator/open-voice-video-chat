@@ -580,9 +580,18 @@ impl ChatProcess {
     }
 
     fn join_readers(&mut self) {
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
+        // The pipes belong to a child that has already exited or been killed.
+        // If the platform still holds a write end open, waiting for end-of-file
+        // forever would wedge the suite; the captured output so far is enough
+        // to diagnose a failure, so let the threads go.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.readers.iter().any(|reader| !reader.is_finished()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
+        self.readers.clear();
     }
 }
 
