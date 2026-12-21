@@ -39,8 +39,18 @@ const IP_C: &str = "127.0.0.4";
 
 /// Startup output has to appear before anything else can happen.
 const STARTUP: Duration = Duration::from_secs(15);
-/// Network propagation (sync, message delivery, reconnection).
+/// Network propagation (sync, message delivery, reconnection). Wine's
+/// emulated TCP and timers occasionally push a two-process delivery past a
+/// minute, so the Windows run gets a wider budget.
+#[cfg(windows)]
+const NET: Duration = Duration::from_secs(120);
+#[cfg(not(windows))]
 const NET: Duration = Duration::from_secs(60);
+/// A short CLI command that has not exited by now is stuck, not slow.
+#[cfg(windows)]
+const CLI_BUDGET: Duration = Duration::from_secs(180);
+#[cfg(not(windows))]
+const CLI_BUDGET: Duration = Duration::from_secs(60);
 
 /// Cargo runs integration tests in parallel by default. mDNS, DHT records and
 /// fixed loopback addresses all cross-test global state, so serialize every
@@ -327,9 +337,7 @@ impl Machine {
         command_builder.arg("--data-dir").arg(self.path());
         command_builder.args(args);
 
-        let output = command_builder.output().unwrap_or_else(|error| {
-            panic!("[{}] failed to spawn `{command}`: {error}", self.label)
-        });
+        let output = output_with_timeout(command_builder, CLI_BUDGET, &command);
         CliOutput {
             command,
             status: output.status,
@@ -630,6 +638,72 @@ fn pump<R: Read + Send + 'static>(pipe: R, output: Arc<Mutex<String>>) -> JoinHa
             }
         }
     })
+}
+
+/// Run a short CLI command and collect its output within `budget`.
+///
+/// Wine can keep a pipe's write end open after the child exits, and
+/// `Command::output` would then wait forever. The readers are bounded here, so
+/// a stuck command fails the test with its captured stderr instead of hanging.
+fn output_with_timeout(
+    mut command: Command,
+    budget: Duration,
+    rendered: &str,
+) -> std::process::Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to spawn `{rendered}`: {error}"));
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        let _ = stdout_tx.send(buffer);
+    });
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr.read_to_end(&mut buffer);
+        let _ = stderr_tx.send(buffer);
+    });
+
+    let deadline = Instant::now() + budget;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = stderr_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                panic!(
+                    "`{rendered}` did not exit within {budget:?}:\n{}",
+                    String::from_utf8_lossy(&stderr)
+                );
+            }
+        }
+    };
+
+    // A leaked write end must not stall collection; whatever arrived is enough
+    // for a failure message, and a passing command has already flushed.
+    std::process::Output {
+        status,
+        stdout: stdout_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default(),
+        stderr: stderr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default(),
+    }
 }
 
 // ---------------------------------------------------------------------------

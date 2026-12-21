@@ -6819,15 +6819,17 @@ impl Daemon {
         {
             // Coordinator frames such as `Heartbeat` carry no channel id, but
             // they still travel on a session derived from a real voice
-            // channel. Anything else is a peer-chosen id: rejecting it here
+            // channel. Anything else is a peer-chosen id: ignoring it here
             // stops `hub.on_remote` from inserting an empty session that
-            // membership will then refuse, forever.
+            // membership will then refuse, forever. A late joiner legitimately
+            // sees frames for a call it has not imported yet, so this is a
+            // stale frame rather than a security rejection.
             self.report(
-                ErrorClass::Security,
+                ErrorClass::Operational,
                 Some(guild_id),
                 "control session",
                 format!(
-                    "rejected control frame on unknown session {}",
+                    "ignored stale voice control frame: unknown session {}",
                     frame.session_id
                 ),
             );
