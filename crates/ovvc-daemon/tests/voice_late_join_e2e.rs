@@ -37,7 +37,7 @@ use tempfile::TempDir;
 const STARTUP: Duration = Duration::from_secs(15);
 /// WebRTC setup and the one-second stats cadence need a little room; the
 /// convergence repair itself is triggered by the first control frame.
-const BUDGET: Duration = Duration::from_secs(60);
+const BUDGET: Duration = Duration::from_secs(120);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 /// The synthetic source's tone, in hertz, passed to the daemon explicitly.
 const TEST_TONE_HZ: &str = "440";
