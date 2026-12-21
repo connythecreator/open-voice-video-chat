@@ -197,11 +197,9 @@ for node in json.load(sys.stdin):
 prepare_camera() {
     # Wine's Media Foundation does not enumerate the host camera on this
     # machine, so the gate feeds a raw RGBA file through the test camera source.
-    # v4l2loopback is still probed and recorded for the native path. These
-    # variables are scoped here so the native Linux test run keeps its own
-    # camera expectations.
-    export OVVC_TEST_CAMERA=1
-    export OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba"
+    # v4l2loopback is still probed and recorded for the native path. The
+    # variables are passed only to the camera probe and the video tests; every
+    # other suite must see the machine's normal media devices.
     if ! require ffmpeg; then
         say "stage 3 camera: ffmpeg missing; camera checks will be skipped"
         record camera skip "ffmpeg missing"
@@ -226,7 +224,8 @@ prepare_camera() {
             > "$LOGS/camera-mf.log" 2>&1
         local mf_devices
         mf_devices=$(grep -c '^camera ' "$LOGS/camera-mf.log" 2>/dev/null || true)
-        wine "$probe" --camera 0 --frames 10 --encoder raw \
+        OVVC_TEST_CAMERA=1 OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba" \
+            wine "$probe" --camera 0 --frames 10 --encoder raw \
             > "$LOGS/camera-probe.log" 2>&1
         if grep -q 'packets=10' "$LOGS/camera-probe.log"; then
             say "stage 3 camera: MF devices $mf_devices; test source delivered 10 packets"
@@ -292,12 +291,22 @@ PY
     while IFS=$'\t' read -r package name executable; do
         [[ -z "$package" ]] && continue
         local log="$TESTS/${package}-${name}.log"
+        # Only the tests that assert against the virtual devices see them.
+        local -a media_env=(env)
+        case "$package:$name" in
+            ovvc-audio:wasapi_e2e)
+                media_env+=(PULSE_SINK=ovvc_out PULSE_SOURCE=ovvc_out.monitor)
+                ;;
+            ovvc-daemon:video_e2e|ovvc-video:*)
+                media_env+=(OVVC_TEST_CAMERA=1 OVVC_TEST_CAMERA_FILE="$MEDIA/camera.rgba")
+                ;;
+        esac
         # Each binary owns its daemons and endpoints. Killing the prefix's
         # wineserver between binaries releases any handle a crashed or leaked
         # child left behind, so one suite cannot wedge the next.
         kill_wineserver
         sleep 1
-        timeout "$limit" wine "$executable" --test-threads=1 > "$log" 2>&1
+        timeout "$limit" "${media_env[@]}" wine "$executable" --test-threads=1 > "$log" 2>&1
         local rc=$?
         local retried=""
         if [[ $rc -ne 0 ]]; then
@@ -308,7 +317,7 @@ PY
             printf '\n=== retry after exit %s ===\n' "$rc" >> "$log"
             kill_wineserver
             sleep 1
-            timeout "$limit" wine "$executable" --test-threads=1 >> "$log" 2>&1
+            timeout "$limit" "${media_env[@]}" wine "$executable" --test-threads=1 >> "$log" 2>&1
             rc=$?
             retried=" after retry"
         fi
@@ -478,8 +487,9 @@ trap cleanup EXIT
 
 export WINEDEBUG=-all
 export OVVC_NET_ALLOW_LOCAL=1
-export PULSE_SINK=ovvc_out
-export PULSE_SOURCE=ovvc_out.monitor
+# Media device overrides are per test: pointing every suite at the virtual sink
+# or camera changes the code path those suites are meant to verify.
+unset PULSE_SINK PULSE_SOURCE OVVC_TEST_CAMERA OVVC_TEST_CAMERA_FILE
 
 if [[ "$STAGE" == all || "$STAGE" == linux ]]; then
     linux_gate
