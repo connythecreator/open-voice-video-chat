@@ -5881,3 +5881,62 @@ fn the_call_panel_has_no_topology_or_role_copy() {
         );
     }
 }
+
+/// The reaction menu is the band-pattern menu: its trigger only exists while
+/// the row is hovered, unless the popup is open. This is the regression that
+/// dropped the menu when the pointer left the trigger on its way to an item.
+#[test]
+fn the_reaction_menu_survives_the_pointer_crossing_into_its_items() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    reveal_message_actions(&mut harness);
+
+    let trigger = harness.get_by_label("Add a reaction");
+    let trigger_rect = trigger.rect();
+    trigger.click();
+    harness.run();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu did not open"
+    );
+
+    // Leave the trigger through the gap between it and the popup.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            trigger_rect.center().x,
+            trigger_rect.bottom() + 2.0,
+        )));
+    harness.step();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu closed while the pointer crossed to it"
+    );
+
+    // Enter the popup and settle a frame there.
+    let item = harness.get_by_label("+1").rect();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(item.center()));
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu closed after the pointer entered it"
+    );
+
+    // The item is still live inside the popup.
+    harness.get_by_label("+1").click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::ToggleReaction { .. })),
+        "clicking a reaction item did not emit its action"
+    );
+}
