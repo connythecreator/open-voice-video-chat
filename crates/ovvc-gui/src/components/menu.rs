@@ -132,3 +132,25 @@ pub fn menu_item_with(
     }
     widgets::tooltip(response, reason, t)
 }
+
+/// Close the popup a menu item was drawn in.
+///
+/// A screen never calls `Ui::close` itself: the menu component owns the
+/// lifetime, so closing is named here too.
+pub fn close_menu(ui: &mut Ui) {
+    ui.close();
+}
+
+/// Whether any menu or popup is open anywhere in the context.
+///
+/// A row that only draws its controls while hovered uses this so the popup's
+/// owner is rebuilt every frame while the pointer is inside the popup.
+pub fn any_menu_open(ctx: &Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+}
+
+/// Open the menu with this component id, for a keyboard path that has no
+/// pointer response to click.
+pub fn open_menu(ctx: &Context, id: Id) {
+    egui::Popup::open_id(ctx, popup_id(id));
+}

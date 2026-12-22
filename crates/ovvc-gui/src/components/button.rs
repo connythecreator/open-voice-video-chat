@@ -2,7 +2,7 @@
 
 use egui::{Response, RichText, Sense, Ui, vec2};
 
-use super::text::{self, Fit};
+use super::text::Fit;
 use crate::metrics as m;
 use crate::theme::Palette;
 use crate::widgets::{self, Icon};
@@ -182,16 +182,4 @@ impl<'a> TextButton<'a> {
             widgets::tooltip(response, self.reason, t)
         }
     }
-}
-
-/// A label that owns its wrapping. Kept here next to the buttons so a screen
-/// composes text through the same policy rather than calling `ui.label`.
-pub fn label(ui: &mut Ui, text: &str, fit: Fit, color: egui::Color32, t: &Palette) -> Response {
-    let font = egui::FontId::monospace(m::TYPE_READ);
-    let width = ui.available_width();
-    let galley = text::galley(ui, text, &font, color, width, fit);
-    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, color);
-    let _ = t;
-    response
 }
