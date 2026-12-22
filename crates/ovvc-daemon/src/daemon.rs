@@ -754,8 +754,10 @@ fn screen_audio_supported() -> bool {
 /// The first hardware VP9 encoder worth trying on this platform.
 ///
 /// The wire carries VP9, so only a VP9-capable device encoder helps. NVENC has
-/// no VP9 encoder; VAAPI and QSV do. A missing render node or an FFmpeg build
-/// without the encoder falls back to software in [`AutoEncoder::select`].
+/// no VP9 encoder; VAAPI and QSV do. A missing or unusable render node, or an
+/// FFmpeg build without the encoder, falls back to software in
+/// [`AutoEncoder::select`], which proves the encoder with a first frame rather
+/// than trusting that the node exists.
 fn hardware_vp9_encoder() -> Option<(String, Vec<String>)> {
     #[cfg(target_os = "linux")]
     {
