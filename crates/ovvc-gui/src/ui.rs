@@ -9,9 +9,9 @@
 
 use crate::components;
 use crate::widgets::{
-    Icon, Tone, bordered_button, bracket_button, field_frame, focus_ring, icon_button,
-    icon_button_colored, icon_button_enabled, icon_text_button, option_button, primary_button,
-    row_divider, separator, tooltip,
+    Icon, Tone, bordered_button, field_frame, focus_ring, icon_button, icon_button_colored,
+    icon_button_enabled, icon_text_button, option_button, primary_button, row_divider, separator,
+    tooltip,
 };
 use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
