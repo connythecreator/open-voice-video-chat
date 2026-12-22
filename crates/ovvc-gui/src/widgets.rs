@@ -214,6 +214,7 @@ pub enum Icon {
     Thread,
     More,
     Dm,
+    Attach,
     Send,
     Next,
     Back,
@@ -448,6 +449,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             boxit((2.0, 3.0), (12.0, 10.0));
             line((5.0, 10.0), (4.0, 12.0));
             line((4.0, 12.0), (8.0, 10.0));
+        }
+        Icon::Attach => {
+            line((9.5, 2.5), (4.0, 8.0));
+            line((4.0, 8.0), (4.0, 11.0));
+            line((4.0, 11.0), (6.5, 13.0));
+            line((6.5, 13.0), (9.0, 10.5));
+            line((9.0, 10.5), (9.0, 6.0));
+            line((9.0, 6.0), (6.0, 3.0));
+            line((6.0, 3.0), (3.0, 6.0));
         }
         Icon::Send => {
             line((2.0, 7.0), (12.0, 7.0));

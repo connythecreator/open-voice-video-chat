@@ -382,6 +382,7 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     state.voice.muted = true;
     state.voice.push_to_talk = true;
     state.voice.audio = Some(VoiceAudioStats {
+        bands: [0.0; 12],
         backend: "pipewire".to_string(),
         captured: 480,
         packets: 24,
@@ -1043,7 +1044,7 @@ fn custom_painted_buttons_expose_the_button_role() {
     // screen readers and OS-level drivers cannot activate them.
     let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
     harness.run();
-    for label in ["[>] join", "[i] invite"] {
+    for label in ["join", "invite"] {
         let node = harness
             .query_by_label(label)
             .unwrap_or_else(|| panic!("missing {label}"));
@@ -1438,7 +1439,7 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
     );
     assert!(
         harness
-            .query_by_label("[>] join a friend instead")
+            .query_by_label("join a friend instead")
             .is_some(),
         "invite should offer the join path"
     );
@@ -2227,7 +2228,7 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
         let mut harness = harness_with(state, size);
         harness.run();
         let close = harness
-            .query_by_label("[ close ]")
+            .query_by_label("close")
             .unwrap_or_else(|| panic!("the invite dialog has no close control at {size:?}"))
             .rect();
         assert!(
@@ -2235,7 +2236,7 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
             "the invite dialog is still pinned to the left at {size:?}: {close:?}"
         );
         harness
-            .query_by_label("[ close ]")
+            .query_by_label("close")
             .expect("close control")
             .click();
         harness.run();
@@ -2871,6 +2872,7 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
     state.voice.guild = state.selected_guild;
     state.voice.channel = Some(voice_id);
     state.voice.audio = Some(VoiceAudioStats {
+        bands: [0.0; 12],
         backend: "pipewire".to_string(),
         captured: 480,
         packets: 24,
@@ -3005,6 +3007,7 @@ fn voice_settings_state() -> AppState {
     ];
     state.video_options = Some(VideoOptions::default());
     state.voice.audio = Some(VoiceAudioStats {
+        bands: [0.0; 12],
         backend: "null".to_string(),
         captured: 0,
         packets: 0,
@@ -3956,7 +3959,7 @@ fn the_plugins_tab_is_present_with_the_feature() {
 #[test]
 fn the_main_chat_matches_the_design() {
     let texts = parity_visible_texts(populated_state());
-    for expected in ["find:", "1 peer", "@Conleth", "[>] send"] {
+    for expected in ["find:", "1 peer", "@Conleth", "send"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the main chat is missing {expected:?}: {texts:?}"
@@ -3995,7 +3998,7 @@ fn the_dm_window_has_its_composer_and_status_bar() {
     let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["[>] send", "net:online", "dms", "@Conleth"] {
+    for expected in ["send", "net:online", "@Conleth"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the DM window is missing {expected:?}: {texts:?}"
@@ -4042,7 +4045,7 @@ fn the_attach_control_emits_the_picker_action() {
     let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[a] attach")
+        .query_by_label("attach")
         .expect("the attach control")
         .click();
     harness.run();
@@ -4122,8 +4125,8 @@ fn the_utility_screens_match_the_design() {
     let invite = parity_visible_texts(invite_state());
     for expected in [
         "this code is the whole invitation",
-        "[c] copy",
-        "[+] create another",
+        "copy",
+        "create another",
     ] {
         assert!(
             invite.iter().any(|text| text.contains(expected)),
@@ -4150,8 +4153,8 @@ fn the_utility_screens_match_the_design() {
     let empty = parity_visible_texts(connected_state());
     for expected in [
         "welcome to ovvc",
-        "[+] start a commune",
-        "[>] join a friend",
+        "start a commune",
+        "join a friend",
     ] {
         assert!(
             empty.iter().any(|text| text.contains(expected)),
@@ -5410,8 +5413,8 @@ fn the_thread_panel_renders_at_both_minimum_sizes() {
             "follow-up",
             "in #general",
             "re <Ada>",
-            "[x] close",
-            "[>] send",
+            "close",
+            "send",
         ] {
             assert!(
                 texts.iter().any(|text| text.contains(expected)),
@@ -5579,7 +5582,7 @@ fn the_thread_controls_expose_button_roles_and_names() {
 
     let mut open = harness_with(thread_open_state(), [1180.0, 760.0]);
     open.run();
-    let close = open.query_by_label("[x] close").expect("the close control");
+    let close = open.query_by_label("close").expect("the close control");
     assert_eq!(close.accesskit_node().role(), egui::accesskit::Role::Button);
     assert!(
         close

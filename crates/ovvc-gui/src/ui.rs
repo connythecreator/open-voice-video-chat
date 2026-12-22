@@ -172,6 +172,9 @@ fn detail_prose(level: DetailLevel) -> String {
 }
 
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) {
+    // Layout epochs advance only on real input or a viewport change; a still
+    // frame reuses every component's measured rectangles.
+    components::layout::observe(ui.ctx());
     motion::install(ui.ctx(), state.reduced_motion, state.motion_level);
     preferences::install(
         ui.ctx(),
@@ -226,25 +229,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         crate::dm_window::draw(ui, state, actions);
         return;
     }
-    draw_top_bar(ui, state, actions, &t);
-    draw_alerts(ui, state, &t);
-    draw_guild_tabs(ui, state, actions, &t);
-    draw_status_bar(ui, state, &t);
-    if state.selected_channel.is_some() && state.selected_channel_denied().is_none() {
-        draw_composer(ui, state, actions, &t);
-    }
-    if state.selected_guild.is_some() {
-        draw_channel_sidebar(ui, state, actions, &t);
-    }
-    // The member rail is always present so `[M]` has a home even when the rail
-    // is collapsed.
-    if state.selected_guild.is_some() {
-        draw_member_panel(ui, state, actions, &t);
-    }
-    draw_central(ui, state, actions, &t);
-    let ctx = ui.ctx().clone();
-    draw_dialogs(&ctx, state, actions, &t);
-    draw_share_fullscreen(&ctx, state, actions, &t);
+    // The main window is one component: it owns which panels exist and the
+    // order that reserves their space.
+    components::ChatShell.show(ui, state, actions);
 }
 
 /// Show the local or first shared screen over the whole window.
@@ -252,7 +239,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
 /// This is an in-window surface rather than a second viewport: it keeps the
 /// call's audio and controls in the same context, and Escape returns to the
 /// call. It draws last so no panel paints over it.
-fn draw_share_fullscreen(
+pub(crate) fn draw_share_fullscreen(
     ctx: &egui::Context,
     state: &mut AppState,
     _actions: &mut [Action],
@@ -355,7 +342,7 @@ fn close_underlying_dialogs(state: &mut AppState) {
 
 // --- chrome ----------------------------------------------------------------
 
-fn draw_top_bar(
+pub(crate) fn draw_top_bar(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -466,7 +453,7 @@ fn alert_style(class: Option<ErrorClass>, t: &theme::Palette) -> (String, Color3
     }
 }
 
-fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+pub(crate) fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     let Some(text) = state.notice.clone() else {
         return;
     };
@@ -487,7 +474,7 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                 );
                 ui.label(RichText::new(text).size(m::TYPE_SMALL).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_text_button(ui, "x", "dismiss", "Dismiss this notice", t).clicked() {
+                    if icon_button(ui, Icon::Close, "dismiss", "Dismiss this notice", t).clicked() {
                         state.notice = None;
                     }
                 });
@@ -495,7 +482,7 @@ fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         });
 }
 
-fn draw_guild_tabs(
+pub(crate) fn draw_guild_tabs(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -537,14 +524,14 @@ fn draw_guild_tabs(
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if icon_text_button(ui, ">", "join", "Join a commune with an invite", t).clicked() {
+                if icon_button(ui, Icon::Join, "join", "Join a commune with an invite", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
                 }
                 // Invite is no longer offered under the commune name, but the
                 // action remains reachable from the guild tab.
                 if state.selected_guild.is_some()
-                    && icon_text_button(ui, "i", "invite", "Create an invite for this commune", t)
+                    && icon_button(ui, Icon::Invite, "invite", "Create an invite for this commune", t)
                         .clicked()
                 {
                     state.invite_code.clear();
@@ -596,7 +583,7 @@ fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
     state.unread_by_guild.get(&guild_id).copied().unwrap_or(0)
 }
 
-fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
+pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     egui::Panel::bottom("status")
         .exact_size(m::STATUS_H)
         .frame(
@@ -740,7 +727,7 @@ fn error_time(at_ms: u64) -> String {
 
 // --- channel sidebar -------------------------------------------------------
 
-fn draw_channel_sidebar(
+pub(crate) fn draw_channel_sidebar(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -849,14 +836,14 @@ fn draw_channel_sidebar(
                         // hides a control that works.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon_text_button(ui, "+", "channel", "Create a channel", t).clicked()
+                            if icon_button(ui, Icon::Add, "create channel", "Create a channel", t).clicked()
                             {
                                 state.dialog_input.clear();
                                 state.channel_kind = ChannelKind::Text;
                                 state.channel_parent = None;
                                 state.dialog = Dialog::CreateChannel;
                             }
-                            if icon_text_button(ui, "+", "category", "Create a category", t)
+                            if icon_button(ui, Icon::Add, "create category", "Create a category", t)
                                 .clicked()
                             {
                                 state.dialog_input.clear();
@@ -966,7 +953,7 @@ fn channel_row(
     }
     focus_ring(ui, &response, t);
     response.context_menu(|ui| {
-        if icon_text_button(ui, "=", "settings", "Rename, move or mute this channel", t).clicked() {
+        if icon_button(ui, Icon::More, "channel", "Rename, move or mute this channel", t).clicked() {
             state.begin_channel_settings(channel.id);
             ui.close();
         }
@@ -1029,7 +1016,7 @@ fn presence_menu(
 
 // --- member panel ----------------------------------------------------------
 
-fn draw_member_panel(
+pub(crate) fn draw_member_panel(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -1425,7 +1412,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
 
 // --- chat ------------------------------------------------------------------
 
-fn draw_central(
+pub(crate) fn draw_central(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -1696,7 +1683,7 @@ fn draw_channel_denied(
                 .color(t.muted),
         );
         ui.add_space(8.0);
-        if icon_text_button(ui, "r", "retry", "Reload this channel", t).clicked() {
+        if icon_button(ui, Icon::Retry, "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
                 channel_id,
@@ -1732,7 +1719,7 @@ fn draw_channel_history_failed(
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(error).size(t.small).color(t.muted)).wrap());
         ui.add_space(8.0);
-        if icon_text_button(ui, "r", "retry", "Reload this channel", t).clicked() {
+        if icon_button(ui, Icon::Retry, "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
                 channel_id,
@@ -1782,7 +1769,7 @@ fn onboarding(
                 ui.add(egui::Label::new(RichText::new(error).color(t.red).size(m::TYPE_SMALL)).wrap());
             }
             ui.add_space(10.0);
-            if icon_text_button(ui, "r", "retry", "Retry", t).clicked() {
+            if icon_button(ui, Icon::Retry, "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
@@ -1797,11 +1784,11 @@ fn onboarding(
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if icon_text_button(ui, "+", "start a commune", "Create your own commune", t).clicked() {
+                if icon_button(ui, Icon::Add, "start a commune", "Create your own commune", t).clicked() {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if icon_text_button(ui, ">", "join a friend", "Join with an invite code", t).clicked() {
+                if icon_button(ui, Icon::Join, "join a friend", "Join with an invite code", t).clicked() {
                     state.join_code.clear();
                     state.dialog = Dialog::Join;
                 }
@@ -1821,7 +1808,7 @@ fn onboarding(
                 .color(t.muted),
             );
             ui.add_space(10.0);
-            if icon_text_button(ui, "r", "retry", "Retry", t).clicked() {
+            if icon_button(ui, Icon::Retry, "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else {
@@ -2478,14 +2465,14 @@ fn draw_channel_header(
                 );
             }
             if let Some(channel_id) = state.selected_channel
-                && ui
-                    .button(
-                        RichText::new("[=] channel")
-                            .size(m::TYPE_SMALL)
-                            .color(t.muted),
+                && icon_button(
+                    ui,
+                    Icon::More,
+                    "channel settings",
+                    "Rename, move or mute this channel",
+                    t,
                     )
-                    .on_hover_text("rename, move or mute this channel")
-                    .clicked()
+                .clicked()
             {
                 state.begin_channel_settings(channel_id);
             }
@@ -2518,13 +2505,13 @@ fn draw_thread_header(
                     .color(t.bright),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let close = icon_text_button(
+                let close = icon_button(
                     ui,
-                    "x",
+                    Icon::Close,
                     "close",
                     "Close the thread and return to the parent channel",
                     t,
-                );
+                    );
                 if close.clicked() {
                     actions.push(Action::SelectChannel {
                         guild_id: thread.channel.guild_id,
@@ -3468,7 +3455,7 @@ fn render_body(ui: &mut egui::Ui, body: &str, t: &theme::Palette) {
 
 // --- composer --------------------------------------------------------------
 
-fn draw_composer(
+pub(crate) fn draw_composer(
     ui: &mut egui::Ui,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -3574,9 +3561,9 @@ fn draw_composer(
             }
 
             ui.horizontal(|ui| {
-                if icon_text_button(
+                if icon_button(
                     ui,
-                    "a",
+                    Icon::Attach,
                     "attach",
                     "Choose a file to send with the next message",
                     t,
@@ -3621,12 +3608,7 @@ fn draw_composer(
                 let send = ui.input(|input| {
                     has_focus && input.key_pressed(egui::Key::Enter) && !input.modifiers.shift
                 });
-                let clicked = tooltip(
-                    bordered_button(ui, "[>] send", t, Tone::Primary),
-                    "Send the message",
-                    t,
-                )
-                .clicked();
+                let clicked = icon_button(ui, Icon::Send, "send", "Send the message", t).clicked();
                 if send || clicked {
                     submit_composer(state, actions);
                 }
@@ -3696,7 +3678,7 @@ fn submit_composer(state: &mut AppState, actions: &mut Vec<Action>) {
 
 // --- dialogs ---------------------------------------------------------------
 
-fn draw_dialogs(
+pub(crate) fn draw_dialogs(
     ctx: &egui::Context,
     state: &mut AppState,
     actions: &mut Vec<Action>,
@@ -3933,7 +3915,7 @@ fn draw_dialogs(
                             }
                             state.dialog = Dialog::None;
                         }
-                        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
+                        if icon_button(ui, Icon::Close, "close", "Close this window", t).clicked() {
                             state.dialog = Dialog::None;
                         }
                     });
@@ -4066,10 +4048,10 @@ fn draw_dialogs(
                             builder.set_label("invite code");
                         });
                         ui.horizontal(|ui| {
-                            if icon_text_button(ui, "c", "copy", "Copy the invite code", t).clicked() {
+                            if icon_button(ui, Icon::Copy, "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
-                            if icon_text_button(ui, "+", "create another", "Create a fresh invite", t).clicked()
+                            if icon_button(ui, Icon::Add, "create another", "Create a fresh invite", t).clicked()
                                 && can_invite
                                 && let Some(guild_id) = state.selected_guild
                             {
@@ -4086,16 +4068,16 @@ fn draw_dialogs(
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if bracket_button(ui, "close", t).clicked() {
+                        if icon_button(ui, Icon::Close, "close", "Close this window", t).clicked() {
                             state.dialog = Dialog::None;
                         }
-                        if icon_text_button(
+                        if icon_button(
                             ui,
-                            ">",
+                            Icon::Join,
                             "join a friend instead",
                             "Close this and paste an invite",
                             t,
-                        )
+                            )
                         .clicked()
                         {
                             state.join_code.clear();
@@ -4746,7 +4728,7 @@ fn profile_panel(
                     .size(m::TYPE_LABEL)
                     .color(t.yellow),
             );
-            if icon_text_button(ui, "r", "retry", "Try again", t).clicked() {
+            if icon_button(ui, Icon::Retry, "retry", "Try again", t).clicked() {
                 state.profile_stale = true;
             }
         });
@@ -4809,7 +4791,7 @@ fn profile_panel(
                     }
                 }
             }
-            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
+            if icon_button(ui, Icon::Close, "cancel", "Cancel and close", t).clicked() {
                 state.cancel_profile_edit();
             }
         });
@@ -4923,7 +4905,7 @@ fn profile_panel(
                 }
             }
         }
-        if icon_text_button(ui, "x", "close", "Close this window", t).clicked() {
+        if icon_button(ui, Icon::Close, "close", "Close this window", t).clicked() {
             state.close_profile();
         }
     });
@@ -10350,6 +10332,7 @@ mod tests {
 
     fn stats(transport: &str, rtt_ms: u32, packets_lost: i64, relayed: bool) -> VoiceAudioStats {
         VoiceAudioStats {
+            bands: [0.0; 12],
             backend: "pipewire".to_string(),
             captured: 480,
             packets: 24,
