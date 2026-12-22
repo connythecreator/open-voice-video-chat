@@ -112,5 +112,5 @@ MEDIA_KEY_VERSION=2 ovvc-utils
 SIGNATURE_ENVELOPE_VERSION=1 ovvc-utils
 BUNDLE_FORMAT=2 ovvc-server
 ABI_VERSION=1 ovvc
-SDK_VERSION=0.5.0-alpha.1 ovvc-sdk
+SDK_VERSION=0.5.0 ovvc-sdk
 ```

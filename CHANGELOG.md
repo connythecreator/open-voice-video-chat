@@ -7,6 +7,8 @@ version may change a wire format and refuse an older peer at the boundary.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
 * **Master and per-user volume.** A call now honours a persisted

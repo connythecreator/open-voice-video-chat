@@ -5670,7 +5670,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-cli",
@@ -5682,7 +5682,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-audio"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "cpal",
@@ -5702,7 +5702,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-bench"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5716,7 +5716,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-cli"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5740,7 +5740,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-client"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-client-api",
@@ -5827,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-daemon"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5863,7 +5863,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-frontend"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-config",
@@ -5877,7 +5877,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-gui"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5922,7 +5922,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-irc"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5979,7 +5979,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-plugin"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -6003,7 +6003,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-rtc"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "if-addrs 0.16.0",
@@ -6036,7 +6036,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-theme"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-config",
@@ -6047,7 +6047,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-tui"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6068,7 +6068,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-video"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "clap",
