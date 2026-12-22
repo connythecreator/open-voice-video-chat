@@ -64,22 +64,13 @@ pub(super) fn draw_diagnostics_page(
                         .and_then(|entry| ovvc_frontend::error_code_by_id(entry.code));
                     match latest {
                         Some(code) => {
-                            let (kind, colour) = alert_style(Some(code.class), t);
-                            components::label(ui,
-                                RichText::new(format!("{kind}  {}  {}", code.id, code.title))
-                                    .size(m::TYPE_MICRO)
-                                    .color(colour),
-                            );
-                            components::label(ui,
-                                RichText::new(code.detail)
-                                    .size(m::TYPE_MICRO)
-                                    .color(t.text),
-                            );
-                            components::label(ui,
-                                RichText::new(format!("do  {}", code.action))
-                                    .size(m::TYPE_MICRO)
-                                    .color(t.muted),
-                            );
+                            let (kind, _) = alert_style(Some(code.class), t);
+                            let title = format!("{kind}  {}  {}", code.id, code.title);
+                            let body = format!("{}\ndo  {}", code.detail, code.action);
+                            let _ = components::Alert::new(alert_severity(code.class))
+                                .variant(components::AlertVariant::Outlined)
+                                .title(&title)
+                                .show(ui, &body);
                             if let Some(log) = &state.error_log
                                 && visible(DetailItem::Connection, state.detail_level)
                             {
@@ -92,11 +83,10 @@ pub(super) fn draw_diagnostics_page(
                         }
                         None => match &state.notice {
                             Some(notice) => {
-                                components::label(ui,
-                                    RichText::new(format!("notice  {notice}"))
-                                        .size(m::TYPE_MICRO)
-                                        .color(t.accent),
-                                );
+                                let body = format!("notice  {notice}");
+                                let _ = components::Alert::new(components::AlertSeverity::Success)
+                                    .variant(components::AlertVariant::Outlined)
+                                    .show(ui, &body);
                             }
                             None => {
                                 components::label(ui,
@@ -229,16 +219,24 @@ pub(super) fn draw_diagnostics_page(
                         .color(t.muted),
                     );
                     components::space(ui, 4.0);
-                    components::label(ui,
-                        RichText::new("TUI / diagnostics: /status /config /policy, same data, text only")
-                            .size(m::TYPE_SMALL)
-                            .color(t.muted),
-                    );
                 });
         });
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/// The alert severity that matches a diagnostic class. Operational conditions
+/// stay warnings, policy refusals are informational, and a bug, security
+/// event or user-facing failure is an error.
+fn alert_severity(class: ErrorClass) -> components::AlertSeverity {
+    match class {
+        ErrorClass::Operational => components::AlertSeverity::Warning,
+        ErrorClass::Policy => components::AlertSeverity::Info,
+        ErrorClass::Bug | ErrorClass::User | ErrorClass::Security => {
+            components::AlertSeverity::Error
+        }
+    }
+}
 
 // The GUI's historical preview width lets the ellipsis extend past `max`; the
 // terminal's bounded `ovvc_frontend::elide` keeps it inside the column budget,

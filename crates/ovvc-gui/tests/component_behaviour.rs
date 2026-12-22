@@ -334,3 +334,144 @@ fn a_disabled_button_neither_acts_nor_hovers_as_active() {
     harness.run();
     assert_eq!(harness.state().clicks, 0, "a disabled button acted");
 }
+
+#[test]
+fn alert_severities_map_to_the_palette_colours() {
+    let t = theme::Palette::default();
+    assert_eq!(
+        components::AlertSeverity::Info.color(&t),
+        t.cyan,
+        "info must use the cyan token"
+    );
+    assert_eq!(
+        components::AlertSeverity::Success.color(&t),
+        t.green,
+        "success must use the green token"
+    );
+    assert_eq!(
+        components::AlertSeverity::Warning.color(&t),
+        t.yellow,
+        "warning must use the yellow token"
+    );
+    assert_eq!(
+        components::AlertSeverity::Error.color(&t),
+        t.red,
+        "error must use the red token"
+    );
+}
+
+#[test]
+fn alert_variants_use_their_own_surface_and_ink() {
+    let t = theme::Palette::default();
+    let tone = components::AlertSeverity::Warning.color(&t);
+
+    assert_eq!(
+        components::AlertVariant::Standard.surface(tone, &t),
+        t.panel,
+        "standard sits on the panel surface"
+    );
+    assert_eq!(
+        components::AlertVariant::Standard.border(tone, &t),
+        t.border,
+        "standard uses the hairline border"
+    );
+    assert_eq!(
+        components::AlertVariant::Outlined.surface(tone, &t),
+        t.chat,
+        "outlined keeps the chat surface"
+    );
+    assert_eq!(
+        components::AlertVariant::Outlined.border(tone, &t),
+        tone,
+        "outlined colours the border by severity"
+    );
+    assert_eq!(
+        components::AlertVariant::Filled.surface(tone, &t),
+        tone,
+        "filled uses the severity colour as its surface"
+    );
+    assert_eq!(
+        components::AlertVariant::Filled.ink(&t),
+        t.bg,
+        "filled reverses the text to the background ink"
+    );
+}
+
+#[test]
+fn alert_reports_action_and_dismiss_clicks() {
+    #[derive(Default)]
+    struct AlertState {
+        dismissed: bool,
+        acted: bool,
+    }
+
+    let mut harness = Harness::builder()
+        .with_size(vec2(420.0, 320.0))
+        .with_context_setup(theme::install)
+        .with_max_steps(8)
+        .build_ui_state(
+            |ui, state| {
+                let response = components::Alert::new(components::AlertSeverity::Warning)
+                    .title("connection flaky")
+                    .action("retry")
+                    .dismissible(true)
+                    .show(ui, "The handshake timed out twice.");
+                if response.action_clicked {
+                    state.acted = true;
+                }
+                if response.dismissed {
+                    state.dismissed = true;
+                }
+            },
+            AlertState::default(),
+        );
+    harness.run();
+
+    harness.get_by_label("retry").click();
+    harness.run();
+    assert!(
+        harness.state().acted,
+        "the action chip did not report a click"
+    );
+    assert!(
+        !harness.state().dismissed,
+        "the action click was reported as a dismiss"
+    );
+
+    harness.get_by_label("dismiss alert").click();
+    harness.run();
+    assert!(
+        harness.state().dismissed,
+        "the dismiss chip did not report a click"
+    );
+}
+
+#[test]
+fn a_long_alert_body_wraps_inside_the_available_width() {
+    fn measure(body: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        let mut size = (0.0, 0.0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(220.0);
+            let start = ui.cursor().min;
+            let _ = components::Alert::new(components::AlertSeverity::Info).show(ui, body);
+            let rect = ui.min_rect();
+            size = (rect.right() - start.x, rect.bottom() - start.y);
+        });
+        output.textures_delta.clear();
+        size
+    }
+
+    let short = measure("short body");
+    let long = measure(
+        "a body that has to wrap across more than one line inside the alert width because it keeps going and going",
+    );
+    assert!(
+        long.1 > short.1 + 10.0,
+        "the long body did not grow the alert height: short {short:?}, long {long:?}"
+    );
+    assert!(
+        long.0 <= 221.0,
+        "the wrapped body escaped the alert width: {long:?}"
+    );
+}

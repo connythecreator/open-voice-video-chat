@@ -119,16 +119,9 @@ impl Panel {
 }
 
 /// The central region left after the side panels claim their space.
+#[derive(Default)]
 pub struct CentralPanel {
     inner: EguiCentralPanel,
-}
-
-impl Default for CentralPanel {
-    fn default() -> Self {
-        Self {
-            inner: EguiCentralPanel::default(),
-        }
-    }
 }
 
 impl CentralPanel {

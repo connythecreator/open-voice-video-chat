@@ -526,7 +526,7 @@ fn the_connection_block_never_shows_crypto_or_transport_internals() {
             let texts = visible_texts(&harness);
             assert_no_clutter(&texts);
             assert!(
-                texts.iter().any(|text| text.contains("net:online")),
+                texts.iter().any(|text| text.contains("online")),
                 "the plain status line must still render at {level:?} {size:?}: {texts:?}"
             );
             assert!(
@@ -828,7 +828,7 @@ fn assigning_a_role_emits_the_action() {
     let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[+] member")
+        .query_by_label("member")
         .expect("Ada can assign the member role")
         .click();
     harness.run();
@@ -964,9 +964,15 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
 
 /// The vocabulary the window must never show, even at Expert. The detailed
 /// facts belong to the daemon log.
-const CLUTTER_STRINGS: [&str; 12] = [
+const CLUTTER_STRINGS: [&str; 18] = [
     "e2ee",
     "epoch",
+    "net:online",
+    "net:offline",
+    "identity key",
+    "peer-to-peer",
+    "signed logs",
+    "tui",
     "trust signed",
     "rtt=",
     "lost=",
@@ -1233,7 +1239,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -1244,7 +1250,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -1256,9 +1262,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     assert_eq!(harness.state().wizard_theme_index, None);
     for preset in ovvc_gui::theme::Preset::all() {
         assert!(
-            harness
-                .query_by_label(&format!("[ {} ]", preset.label()))
-                .is_some(),
+            harness.query_by_label(preset.label()).is_some(),
             "the setup theme step should offer {}",
             preset.label()
         );
@@ -1277,7 +1281,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1289,7 +1293,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1300,7 +1304,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1311,7 +1315,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] finish")
+            .query_by_label("finish")
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
@@ -3343,11 +3347,7 @@ fn the_settings_tabs_match_the_design() {
     }
 
     let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
-    for expected in [
-        "this device's addresses, peers and online state",
-        "state",
-        "peers",
-    ] {
+    for expected in ["this device's connection", "state", "online"] {
         assert!(
             network.iter().any(|text| text.contains(expected)),
             "the network tab is missing {expected:?}: {network:?}"
@@ -3647,7 +3647,7 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
     harness.run();
     assert_eq!(harness.state().dialog, Dialog::LeaveGuild);
     harness
-        .query_by_label("[ leave commune ]")
+        .query_by_label("leave commune")
         .expect("leave confirmation")
         .click();
     harness.run();
@@ -3673,7 +3673,7 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
     harness.run();
     assert_eq!(harness.state().dialog, Dialog::DeleteGuild);
     harness
-        .query_by_label("[ delete from this device ]")
+        .query_by_label("delete from this device")
         .expect("delete confirmation")
         .click();
     harness.run();
@@ -3958,7 +3958,7 @@ fn the_plugins_tab_is_present_with_the_feature() {
 #[test]
 fn the_main_chat_matches_the_design() {
     let texts = parity_visible_texts(populated_state());
-    for expected in ["find:", "1 peer", "@Conleth", "send"] {
+    for expected in ["find:", "1 person online", "@Conleth", "send"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the main chat is missing {expected:?}: {texts:?}"
@@ -3997,7 +3997,7 @@ fn the_dm_window_has_its_composer_and_status_bar() {
     let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["send", "net:online", "@Conleth"] {
+    for expected in ["send", "online", "@Conleth"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the DM window is missing {expected:?}: {texts:?}"
@@ -4336,16 +4336,16 @@ fn the_network_map_matches_the_design() {
     state.detail_level = DetailLevel::Expert;
     let texts = parity_visible_texts(state);
     for expected in [
-        "network map: swarms and peers",
+        "network map",
         "connection",
-        "net:online",
-        "connected",
-        "swarms",
+        "online",
+        "1 device",
+        "communities",
         "this device",
         "solid: direct link",
         "dashed: relayed link",
-        "ring: swarm boundary",
-        "dot: peer device",
+        "ring: community",
+        "dot: device",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
@@ -4366,7 +4366,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let texts = visible_texts(&harness);
     // The tile grid is the single home for the participant captions; the old
     // duplicate "participants" strip is gone.
-    for expected in ["Conleth [you]", "Ada", "Grace", "[v] camera: on"] {
+    for expected in ["Conleth [you]", "Ada", "Grace", "camera on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
@@ -4387,7 +4387,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "[v] camera: on"] {
+    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "camera on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"
@@ -4419,7 +4419,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[v] camera: off")),
+        texts.iter().any(|text| text.contains("camera off")),
         "the camera-off control is missing: {texts:?}"
     );
 }
@@ -4430,7 +4430,7 @@ fn the_voice_panel_camera_and_screen_buttons_emit_toggles() {
     harness.run();
 
     harness
-        .query_by_label("[v] camera: on")
+        .query_by_label("camera on")
         .expect("the camera control should be in the accessibility tree")
         .click();
     harness.run();
@@ -4449,7 +4449,7 @@ fn the_voice_panel_camera_and_screen_buttons_emit_toggles() {
 
     actions.borrow_mut().clear();
     harness
-        .query_by_label("[s] screen: off")
+        .query_by_label("screen off")
         .expect("the screen control should be in the accessibility tree")
         .click();
     harness.run();
@@ -4755,7 +4755,7 @@ fn detaching_the_page_requests_the_window() {
     let (mut harness, actions) = harness_collecting(dm_window_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[o] window")
+        .query_by_label("window")
         .expect("the dm page has no detach control")
         .click();
     harness.run();
@@ -4815,7 +4815,7 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[call]")),
+        texts.iter().any(|text| text.contains("call")),
         "the dm page has no call control: {texts:?}"
     );
 
@@ -4827,7 +4827,7 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[ join call ]")),
+        texts.iter().any(|text| text.contains("join call")),
         "the dm call bar did not offer a join: {texts:?}"
     );
 
@@ -5127,7 +5127,7 @@ fn the_profile_add_friend_uses_the_same_friend_request() {
     let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[+] add friend")
+        .query_by_label("add friend")
         .expect("the profile has no friend action")
         .click();
     harness.run();
@@ -5647,8 +5647,8 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "microphone level",
         "camera",
         "camera device",
-        "camera resolution",
-        "camera frame rate",
+        "camera quality",
+        "automatic",
         "screen share",
         "screen resolution",
         "720p",
@@ -5713,41 +5713,6 @@ fn the_voice_settings_controls_emit_video_options() {
             .screen_fps,
         10,
         "10 fps did not set the frame rate"
-    );
-
-    actions.borrow_mut().clear();
-    harness
-        .query_by_label("camera resolution: 720p")
-        .expect("the camera 720p control should be in the accessibility tree")
-        .click();
-    harness.run();
-    let changed = actions.borrow().iter().find_map(|action| match action {
-        Action::SetVideoOptions(options) => Some(options.clone()),
-        _ => None,
-    });
-    let changed = changed.expect("camera 720p must emit SetVideoOptions");
-    assert_eq!(
-        (changed.camera_width, changed.camera_height),
-        (1280, 720),
-        "camera 720p did not set 1280x720"
-    );
-
-    actions.borrow_mut().clear();
-    harness
-        .query_by_label("camera frame rate: 60 fps")
-        .expect("the camera 60 fps control should be in the accessibility tree")
-        .click();
-    harness.run();
-    let changed = actions.borrow().iter().find_map(|action| match action {
-        Action::SetVideoOptions(options) => Some(options.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        changed
-            .expect("camera 60 fps must emit SetVideoOptions")
-            .camera_fps,
-        60,
-        "camera 60 fps did not set the frame rate"
     );
 
     actions.borrow_mut().clear();

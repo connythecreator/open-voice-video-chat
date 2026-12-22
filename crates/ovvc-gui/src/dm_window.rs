@@ -51,7 +51,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             if components::add(
                 ui,
                 components::Button::new(
-                    egui::RichText::new("[x]")
+                    egui::RichText::new("close")
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
                 ),
@@ -73,7 +73,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 && components::add(
                     ui,
                     components::Button::new(
-                        egui::RichText::new("[o] window")
+                        egui::RichText::new("window")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     ),
@@ -89,7 +89,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 && components::add(
                     ui,
                     components::Button::new(
-                        egui::RichText::new("[call]")
+                        egui::RichText::new("call")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     ),
@@ -104,7 +104,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 && components::add(
                     ui,
                     components::Button::new(
-                        egui::RichText::new("[search]")
+                        egui::RichText::new("search")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     ),
@@ -129,25 +129,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             components::centered_row(ui, |ui| {
                 components::label(
                     ui,
-                    egui::RichText::new(if state.connected {
-                        "net:online"
-                    } else {
-                        "net:offline"
-                    })
-                    .size(m::TYPE_MICRO)
-                    .color(if state.connected { t.green } else { t.red }),
+                    egui::RichText::new(if state.connected { "online" } else { "offline" })
+                        .size(m::TYPE_MICRO)
+                        .color(if state.connected { t.green } else { t.red }),
                 );
                 components::label(
                     ui,
                     egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted),
                 );
-                let peers = state.online_peers();
+                let count = state.online_peers();
                 components::label(
                     ui,
-                    egui::RichText::new(if peers == 1 {
-                        "1 peer".to_string()
+                    egui::RichText::new(if count == 1 {
+                        "1 person online".to_string()
                     } else {
-                        format!("{peers} peers")
+                        format!("{count} people online")
                     })
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
@@ -233,7 +229,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if components::add(
                     ui,
                     components::Button::new(
-                        egui::RichText::new("[>] send")
+                        egui::RichText::new("send")
                             .size(m::TYPE_LABEL)
                             .color(t.select_fg),
                     )
@@ -293,7 +289,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                         if components::add(
                             ui,
                             components::Button::new(
-                                egui::RichText::new("[x] leave call")
+                                egui::RichText::new("leave call")
                                     .size(m::TYPE_SMALL)
                                     .color(t.select_fg),
                             ),
@@ -308,7 +304,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     } else if components::add(
                         ui,
                         components::Button::new(
-                            egui::RichText::new("[ join call ]")
+                            egui::RichText::new("join call")
                                 .size(m::TYPE_SMALL)
                                 .color(t.select_fg),
                         ),
@@ -335,7 +331,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if components::add(
                         ui,
                         components::Button::new(
-                            egui::RichText::new(if muted { "[muted]" } else { "[mute]" })
+                            egui::RichText::new(if muted { "muted" } else { "mute" })
                                 .size(m::TYPE_MICRO)
                                 .color(if muted { t.yellow } else { t.muted }),
                         ),
@@ -347,7 +343,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if components::add(
                         ui,
                         components::Button::new(
-                            egui::RichText::new(if deafened { "[deafened]" } else { "[deafen]" })
+                            egui::RichText::new(if deafened { "deafened" } else { "deafen" })
                                 .size(m::TYPE_MICRO)
                                 .color(if deafened { t.yellow } else { t.muted }),
                         ),
@@ -359,7 +355,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     if components::add(
                         ui,
                         components::Button::new(
-                            egui::RichText::new(if push_to_talk { "[ptt on]" } else { "[ptt]" })
+                            egui::RichText::new(if push_to_talk { "ptt on" } else { "ptt" })
                                 .size(m::TYPE_MICRO)
                                 .color(if push_to_talk { t.green } else { t.muted }),
                         ),
@@ -456,7 +452,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if media > 0 {
                     components::label(
                         ui,
-                        egui::RichText::new(format!("[media] {media} files"))
+                        egui::RichText::new(format!("media · {media} files"))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
@@ -514,7 +510,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if components::add(
                     ui,
                     components::Button::new(
-                        egui::RichText::new("[>] find")
+                        egui::RichText::new("find")
                             .size(m::TYPE_SMALL)
                             .color(t.bright),
                     ),
@@ -1070,8 +1066,8 @@ fn draw_add_from_commune(
     }
 }
 
-/// A compact `[ label ]` action in the rail with an explicit AccessKit name and
-/// the reason when it is refused.
+/// A compact action in the rail with an explicit AccessKit name and the
+/// reason when it is refused.
 fn rail_action(
     ui: &mut egui::Ui,
     label: &str,
@@ -1080,7 +1076,7 @@ fn rail_action(
     reason: &str,
     t: &theme::Palette,
 ) -> bool {
-    let text = format!("[ {label} ]");
+    let text = label.to_string();
     let response = components::add_enabled(
         ui,
         enabled,

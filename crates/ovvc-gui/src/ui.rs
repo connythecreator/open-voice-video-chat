@@ -292,7 +292,7 @@ pub(crate) fn draw_share_fullscreen(
                             ui,
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if option_button(ui, "[x] exit", "exit fullscreen share", false, t)
+                                if option_button(ui, "exit", "exit fullscreen share", false, t)
                                     .clicked()
                                 {
                                     exit = true;
@@ -433,7 +433,7 @@ pub(crate) fn draw_top_bar(
                         ui,
                         Icon::Network,
                         "network map",
-                        "Show the peer map",
+                        "Show the network map",
                         true,
                         t,
                     )
@@ -663,14 +663,14 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme
                 } else if let Some(guild) = state.selected_guild_meta() {
                     components::label(
                         ui,
-                        RichText::new(format!("commune:{}", guild.name))
+                        RichText::new(guild.name.clone())
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else {
                     components::label(
                         ui,
-                        RichText::new("commune:-")
+                        RichText::new("no commune")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
@@ -1138,6 +1138,38 @@ pub(crate) fn draw_member_panel(
             }
 
             current_user_card(ui, state, actions, t);
+
+            if let Some(channel) = state.selected_channel_meta()
+                && channel.kind == ChannelKind::Voice
+                && state.voice.channel == Some(channel.id)
+            {
+                components::space(ui, 4.0);
+                section_header(ui, &channel.name, t);
+                let count = state
+                    .voice
+                    .snapshots
+                    .get(&channel.id)
+                    .map_or(0, |snapshot| snapshot.members.len());
+                components::label(
+                    ui,
+                    RichText::new(format!("{count} people"))
+                        .size(m::TYPE_SMALL)
+                        .color(t.text),
+                );
+                let camera_on = state
+                    .identity
+                    .is_some_and(|author| state.voice.local_state(author).video);
+                if camera_on {
+                    components::label(
+                        ui,
+                        RichText::new("auto quality · 16:9")
+                            .size(m::TYPE_SMALL)
+                            .color(t.muted),
+                    );
+                }
+                components::space(ui, 4.0);
+            }
+
             components::space(ui, 8.0);
 
             // The members header owns the roster count and the `[M]` toggle.
@@ -1272,7 +1304,7 @@ pub(crate) fn draw_member_panel(
                                 components::row(ui, |ui| {
                                     if option_button(
                                         ui,
-                                        "[ - ]",
+                                        "−",
                                         "decrease this member's volume",
                                         false,
                                         t,
@@ -1294,7 +1326,7 @@ pub(crate) fn draw_member_panel(
                                     );
                                     if option_button(
                                         ui,
-                                        "[ + ]",
+                                        "+",
                                         "increase this member's volume",
                                         false,
                                         t,
@@ -1607,7 +1639,7 @@ pub(crate) fn draw_central(
                             let older = components::add(
                                 ui,
                                 components::Button::new(
-                                    RichText::new("[<] load older").size(t.small).color(t.muted),
+                                    RichText::new("load older").size(t.small).color(t.muted),
                                 )
                                 .frame(false),
                             );
@@ -1854,7 +1886,7 @@ fn onboarding(
         );
         components::label(
             ui,
-            RichText::new("a terminal for peers")
+            RichText::new("a terminal for people")
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
         );
@@ -1981,7 +2013,7 @@ fn draw_voice_panel(
         components::row_gap(ui, 8.0);
         if joined_here {
             if tooltip(
-                bordered_button(ui, "[x] leave call", t, Tone::Primary),
+                bordered_button(ui, "leave call", t, Tone::Primary),
                 "Leave the voice call",
                 t,
             )
@@ -1994,7 +2026,7 @@ fn draw_voice_panel(
                 });
             }
         } else if can_join
-            && primary_button(ui, "[ join call ]", t).clicked()
+            && primary_button(ui, "join call", t).clicked()
             && let Some(guild_id) = guild_id
         {
             actions.push(Action::VoiceJoin {
@@ -2194,15 +2226,15 @@ fn voice_flag_button(
     on: bool,
     t: &theme::Palette,
 ) -> egui::Response {
-    let (icon, help) = match label {
-        "mute" => ("m", "Mute your microphone"),
-        "deafen" => ("d", "Stop hearing the call"),
-        "ptt" => ("p", "Push to talk with F8"),
-        "camera" => ("v", "Toggle your camera"),
-        "screen" => ("s", "Share your screen"),
-        _ => ("?", "Toggle this call flag"),
+    let help = match label {
+        "mute" => "Mute your microphone",
+        "deafen" => "Stop hearing the call",
+        "ptt" => "Push to talk with F8",
+        "camera" => "Toggle your camera",
+        "screen" => "Share your screen",
+        _ => "Toggle this call flag",
     };
-    let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });
+    let text = format!("{label} {}", if on { "on" } else { "off" });
     let response = components::add(
         ui,
         components::Button::new(RichText::new(text).size(m::TYPE_SMALL).color(if on {
@@ -2210,7 +2242,12 @@ fn voice_flag_button(
         } else {
             t.muted
         }))
-        .frame(false),
+        .fill(if on {
+            t.select_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        })
+        .frame(true),
     );
     focus_ring(ui, &response, t);
     tooltip(response, help, t)
@@ -2373,15 +2410,26 @@ pub(crate) fn draw_call_stage(
     };
     let rows = count.div_ceil(cols);
     let gap = 6.0;
-    let tile_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(80.0);
-    let tile_h = ((height - gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(70.0);
+    // Camera tiles are always 16:9, centred inside the stage. Sizing them to
+    // the cell instead stretched a 4:3 source and made the grid change shape
+    // with the window.
+    const CAMERA_ASPECT: f32 = 16.0 / 9.0;
+    let cell_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(80.0);
+    let cell_h = ((height - gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(70.0);
+    let tile_w = cell_w.min(cell_h * CAMERA_ASPECT);
+    let tile_h = tile_w / CAMERA_ASPECT;
+    let block = egui::vec2(
+        tile_w * cols as f32 + gap * cols.saturating_sub(1) as f32,
+        tile_h * rows as f32 + gap * rows.saturating_sub(1) as f32,
+    );
     let (grid, _) = components::allocate_exact_size(ui, egui::vec2(width, height), Sense::hover());
+    let origin = grid.min + (grid.size() - block) / 2.0;
     let painter = components::painter(ui).clone();
     for (index, member) in members.iter().enumerate() {
         let col = index % cols;
         let row = index / cols;
         let rect = egui::Rect::from_min_size(
-            grid.min + egui::vec2(col as f32 * (tile_w + gap), row as f32 * (tile_h + gap)),
+            origin + egui::vec2(col as f32 * (tile_w + gap), row as f32 * (tile_h + gap)),
             egui::vec2(tile_w, tile_h),
         );
         painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
@@ -2411,13 +2459,26 @@ pub(crate) fn draw_call_stage(
             .unwrap_or_else(|| {
                 video_aspect(state, member.author, ovvc_ipc::VideoSourceKind::Camera)
             });
-        let image_rect =
-            egui::Rect::from_center_size(inner.center(), fit_within_size(inner.size(), aspect));
+        let image_rect = egui::Rect::from_center_size(
+            inner.center(),
+            fit_within_size(inner.size(), CAMERA_ASPECT),
+        );
         if let Some(texture) = texture {
+            // Fill the 16:9 box by cropping the source, not by letterboxing
+            // it: every camera reads at the same shape whatever the sensor.
+            let (uv_min, uv_max) = if aspect > CAMERA_ASPECT {
+                let visible = CAMERA_ASPECT / aspect;
+                let x = (1.0 - visible) / 2.0;
+                (egui::pos2(x, 0.0), egui::pos2(1.0 - x, 1.0))
+            } else {
+                let visible = aspect / CAMERA_ASPECT;
+                let y = (1.0 - visible) / 2.0;
+                (egui::pos2(0.0, y), egui::pos2(1.0, 1.0 - y))
+            };
             painter.image(
                 texture.id(),
                 image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Rect::from_min_max(uv_min, uv_max),
                 Color32::WHITE,
             );
         } else {
@@ -3096,7 +3157,7 @@ pub(crate) fn message_row(
     });
 
     row_response.context_menu(|ui| {
-        if components::button(ui, "[<] reply").clicked() {
+        if components::button(ui, "reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
@@ -3122,14 +3183,14 @@ pub(crate) fn message_row(
                     components::close_menu(ui);
                 }
             }
-            if is_self && components::button(ui, "[e] edit").clicked() {
+            if is_self && components::button(ui, "edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
                 components::close_menu(ui);
             }
-            if is_self && components::button(ui, "[x] delete").clicked() {
+            if is_self && components::button(ui, "delete").clicked() {
                 actions.push(Action::DeleteMessage {
                     guild_id,
                     target: message.event_id,
@@ -3963,7 +4024,7 @@ pub(crate) fn draw_dialogs(
                     let response = components::add(ui,
                         components::TextField::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
-                    if primary_button(ui, "[ create ]", t).clicked()
+                    if primary_button(ui, "create", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -3983,7 +4044,7 @@ pub(crate) fn draw_dialogs(
                     components::space(ui, 4.0);
                     category_picker(ui, state, t);
                     components::space(ui, 6.0);
-                    if primary_button(ui, "[ create ]", t).clicked()
+                    if primary_button(ui, "create", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -4005,7 +4066,7 @@ pub(crate) fn draw_dialogs(
                     let response = components::add(ui,
                         components::TextField::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
-                    if primary_button(ui, "[ create ]", t).clicked()
+                    if primary_button(ui, "create", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -4044,7 +4105,7 @@ pub(crate) fn draw_dialogs(
                         )
                         .labelled_by(name_label.id);
                     components::space(ui, 4.0);
-                    if primary_button(ui, "[ create ]", t).clicked()
+                    if primary_button(ui, "create", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                     {
@@ -4095,9 +4156,9 @@ pub(crate) fn draw_dialogs(
                     components::space(ui, 4.0);
                     let muted = state.is_muted_channel(channel_id);
                     if components::button(ui, if muted {
-                            "[ unmute channel ]"
+                            "unmute channel"
                         } else {
-                            "[ mute channel ]"
+                            "mute channel"
                         })
                         .clicked()
                     {
@@ -4110,7 +4171,7 @@ pub(crate) fn draw_dialogs(
                     }
                     components::separator(ui);
                     components::row(ui, |ui| {
-                        if primary_button(ui, "[ apply ]", t).clicked()
+                        if primary_button(ui, "apply", t).clicked()
                             && let Some(guild_id) = state.selected_guild
                         {
                             let name = state.rename_input.trim().to_string();
@@ -4138,7 +4199,7 @@ pub(crate) fn draw_dialogs(
                 Dialog::Join => {
                     components::label(ui,
                         RichText::new(
-                            "paste the invite your friend sent, then press [ join ]. the code is the whole invitation.",
+                            "paste the invite your friend sent, then press join. the code is the whole invitation.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.text),
@@ -4150,7 +4211,7 @@ pub(crate) fn draw_dialogs(
                             .desired_width(f32::INFINITY)
                             .hint_text("paste an invite code"),
                     );
-                    if primary_button(ui, "[ join ]", t).clicked() {
+                    if primary_button(ui, "join", t).clicked() {
                         let code = state.join_code.trim().to_string();
                         if !code.is_empty() {
                             actions.push(Action::JoinGuild { code });
@@ -4171,7 +4232,7 @@ pub(crate) fn draw_dialogs(
                     let addresses = state.invite_addresses();
                     components::label(ui,
                         RichText::new(
-                            "this code is the whole invitation. send it to your friend, then have them open ovvc, choose [ join a friend ] in setup, paste it, and press [ join ].",
+                            "this code is the whole invitation. send it to your friend, then have them open ovvc, choose join a friend in setup, paste it, and press join.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.text),
@@ -4205,7 +4266,7 @@ pub(crate) fn draw_dialogs(
                         if !addresses.is_empty() {
                             if state.streamer_mode {
                                 components::label(ui,
-                                    RichText::new("[ addresses hidden while streaming ]")
+                                    RichText::new("addresses hidden while streaming")
                                         .size(m::TYPE_MICRO)
                                         .color(t.yellow),
                                 );
@@ -4223,7 +4284,7 @@ pub(crate) fn draw_dialogs(
                         let create = components::add_enabled(ui,
                             can_invite,
                             components::Button::new(
-                                RichText::new("[i] create invite").size(m::TYPE_LABEL).color(
+                                RichText::new("create invite").size(m::TYPE_LABEL).color(
                                     if can_invite { t.select_fg } else { t.faint },
                                 ),
                             )
@@ -4243,7 +4304,7 @@ pub(crate) fn draw_dialogs(
                         );
                     } else if state.streamer_mode {
                         components::label(ui,
-                            RichText::new("[ invite code hidden while streaming ]")
+                            RichText::new("invite code hidden while streaming")
                                 .size(m::TYPE_SMALL)
                                 .color(t.yellow),
                         );
@@ -4324,7 +4385,7 @@ pub(crate) fn draw_dialogs(
                     );
                     components::space(ui, 8.0);
                     components::row(ui, |ui| {
-                        if primary_button(ui, "[ leave commune ]", t).clicked() {
+                        if primary_button(ui, "leave commune", t).clicked() {
                             if let Some(guild_id) = state.commune_action {
                                 actions.push(Action::LeaveGuild { guild_id });
                             }
@@ -4358,7 +4419,7 @@ pub(crate) fn draw_dialogs(
                     );
                     components::space(ui, 8.0);
                     components::row(ui, |ui| {
-                        if primary_button(ui, "[ delete from this device ]", t).clicked() {
+                        if primary_button(ui, "delete from this device", t).clicked() {
                             if let Some(guild_id) = state.commune_action {
                                 actions.push(Action::DeleteGuild { guild_id });
                             }
@@ -4630,9 +4691,10 @@ fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &th
 /// the source is off; the caller shows the plain "preview appears while…"
 /// note instead.
 fn video_preview(ui: &mut egui::Ui, texture: &egui::TextureHandle, t: &theme::Palette) {
+    const TARGET: f32 = 16.0 / 9.0;
     let [width, height] = texture.resolution();
     let aspect = width as f32 / height.max(1) as f32;
-    let size = fit_within_size(egui::vec2(ui.available_width().min(320.0), 240.0), aspect);
+    let size = fit_within_size(egui::vec2(ui.available_width().min(320.0), 240.0), TARGET);
     let (rect, _) = components::allocate_exact_size(ui, size, Sense::hover());
     let painter = components::painter(ui);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
@@ -4642,10 +4704,19 @@ fn video_preview(ui: &mut egui::Ui, texture: &egui::TextureHandle, t: &theme::Pa
         Stroke::new(1.0, t.border),
         egui::StrokeKind::Inside,
     );
+    let (uv_min, uv_max) = if aspect > TARGET {
+        let visible = TARGET / aspect;
+        let x = (1.0 - visible) / 2.0;
+        (egui::pos2(x, 0.0), egui::pos2(1.0 - x, 1.0))
+    } else {
+        let visible = aspect / TARGET;
+        let y = (1.0 - visible) / 2.0;
+        (egui::pos2(0.0, y), egui::pos2(1.0, 1.0 - y))
+    };
     painter.image(
         texture.id(),
         rect.shrink(1.0),
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Rect::from_min_max(uv_min, uv_max),
         Color32::WHITE,
     );
 }
@@ -4864,7 +4935,7 @@ fn profile_panel(
                 if *manageable && writable {
                     let revoke = role_action_named(
                         ui,
-                        "[-]",
+                        "−",
                         &format!("revoke {}", role.name),
                         true,
                         &format!("Revoke {} from this member", role.name),
@@ -4892,7 +4963,7 @@ fn profile_panel(
                 for role in &assignable {
                     let assign = role_action(
                         ui,
-                        &format!("[+] {}", role.name),
+                        &role.name,
                         true,
                         &format!("Assign {} to this member", role.name),
                         t,
@@ -5022,13 +5093,13 @@ fn profile_panel(
                     ui,
                     false,
                     components::Button::new(
-                        RichText::new("[~] saving...")
+                        RichText::new("saving...")
                             .size(m::TYPE_LABEL)
                             .color(t.muted),
                     ),
                 )
             } else {
-                primary_button(ui, "[ save ]", t)
+                primary_button(ui, "save", t)
             };
             if save.clicked() {
                 match state.profile_save_request() {
@@ -5099,7 +5170,7 @@ fn profile_panel(
                 ui,
                 can_edit,
                 components::Button::new(
-                    RichText::new("[e] edit profile")
+                    RichText::new("edit profile")
                         .size(m::TYPE_LABEL)
                         .color(if can_edit { t.bright } else { t.faint }),
                 ),
@@ -5121,7 +5192,7 @@ fn profile_panel(
                 && components::add(
                     ui,
                     components::Button::new(
-                        RichText::new("[+] add friend")
+                        RichText::new("add friend")
                             .size(m::TYPE_LABEL)
                             .color(t.bright),
                     ),
@@ -5136,11 +5207,7 @@ fn profile_panel(
             }
             if let Some(context) = context {
                 let opening = state.dm_opening == Some(author);
-                let label = if opening {
-                    "[ opening... ]"
-                } else {
-                    "[ message ]"
-                };
+                let label = if opening { "opening..." } else { "message" };
                 if components::add_enabled(
                     ui,
                     !opening,
@@ -5910,7 +5977,7 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
         "state" => (
             "Whether this commune is reachable right now.",
             "Shows this commune's online state and the action to change it.",
-            "net:online / net:offline from the connection snapshot.",
+            "online / offline from the connection snapshot.",
         ),
         "invite a friend" => (
             "Create a code a friend can use to join.",
@@ -5928,18 +5995,18 @@ fn setting_description(key: &str, level: DetailLevel) -> &'static str {
             "/ip4/<ip>/tcp/<port> or /dns4/<name>/tcp/<port>; UPnP/NAT-PMP can fill it when ticked.",
         ),
         "dial address" => (
-            "A peer address to connect to directly.",
-            "Adds a fallback peer when discovery cannot find it.",
+            "An address to connect to directly.",
+            "Adds a fallback when discovery cannot find someone.",
             "optional multiaddr; used when mDNS and the invite cannot reach.",
         ),
         "relay address" => (
             "A relay that can carry the connection.",
-            "Optional relay circuit for peers that cannot connect directly.",
-            "/ip4/<relay>/tcp/4001/p2p/<peer id>; ovvc runs no relay service.",
+            "Optional relay for people who cannot connect directly.",
+            "/ip4/<relay>/tcp/4001/p2p/<device id>; ovvc runs no relay service.",
         ),
-        "peers" => (
+        "devices" => (
             "How many other machines are connected.",
-            "Shows the connected peer count.",
+            "Shows the connected device count.",
             "0 means waiting; the count comes from the connection snapshot.",
         ),
         "policy" => (
@@ -6321,11 +6388,7 @@ struct ConnectionFacts {
 
 impl ConnectionFacts {
     fn net_label(&self) -> &'static str {
-        if self.online {
-            "net:online"
-        } else {
-            "net:offline"
-        }
+        if self.online { "online" } else { "offline" }
     }
 
     fn status_word(&self) -> &'static str {
@@ -6334,9 +6397,17 @@ impl ConnectionFacts {
 
     fn peer_label(&self) -> String {
         match self.peers {
-            0 => "waiting for peers".to_string(),
-            1 => "1 peer".to_string(),
-            peers => format!("{peers} peers"),
+            0 => "waiting to connect".to_string(),
+            1 => "1 person online".to_string(),
+            count => format!("{count} people online"),
+        }
+    }
+
+    fn device_label(&self) -> String {
+        match self.peers {
+            0 => "none yet".to_string(),
+            1 => "1 device".to_string(),
+            count => format!("{count} devices"),
         }
     }
 }
@@ -7046,13 +7117,20 @@ fn roles_tab(
         } else if !can_create {
             "you cannot create a role at or above your own rank"
         } else {
-            "Create the swarm admin role: manage peers, commune and roles"
+            "Create the commune admin role: manage people, commune and roles"
         };
-        let preset = role_action_icon(ui, Icon::Roles, "swarm admin", preset_ok, preset_reason, t);
+        let preset = role_action_icon(
+            ui,
+            Icon::Roles,
+            "commune admin",
+            preset_ok,
+            preset_reason,
+            t,
+        );
         if preset.clicked() {
             actions.push(Action::CreateRole {
                 guild_id,
-                name: "swarm admin".to_string(),
+                name: "commune admin".to_string(),
                 colour: 0x5cff8a,
                 position: next_position,
                 permissions: ovvc_core::roles::Permission::MANAGE_PEERS
@@ -7683,7 +7761,7 @@ fn settings_description(tab: SettingsTab) -> &'static str {
         SettingsTab::Keybinds => "keys for voice and calls; push-to-talk is fixed to F8 here",
         SettingsTab::Language => "language, time and date formats; these are planned",
         SettingsTab::Advanced => "diagnostics, the network map and developer tools",
-        SettingsTab::Network => "this device's addresses, peers and online state",
+        SettingsTab::Network => "this device's connection",
         SettingsTab::Overview => "this commune's lifecycle and administration",
         SettingsTab::Roles => "roles, permission bits, channel overrides and the role audit trail",
         #[cfg(feature = "unbacked-ui")]
@@ -7828,7 +7906,7 @@ fn profile_identity_group(
                 .desired_width(260.0)
                 .hint_text("enter a display name"),
         );
-        if primary_button(ui, "[ save name ]", t).clicked()
+        if primary_button(ui, "save name", t).clicked()
             && let Some(guild_id) = state.selected_guild
         {
             let name = state.dialog_input.trim().to_string();
@@ -7924,7 +8002,7 @@ fn privacy_messages_group(
     let on = state.social.allow_non_friend_dms;
     if option_button(
         ui,
-        if on { "[ on ]" } else { "[ off ]" },
+        if on { "on" } else { "off" },
         "allow non-friend dms",
         on,
         t,
@@ -8043,9 +8121,9 @@ fn privacy_data_group(
     if option_button(
         ui,
         if streamer {
-            "[ streamer: on ]"
+            "streamer on"
         } else {
-            "[ streamer: off ]"
+            "streamer off"
         },
         "streamer mode",
         streamer,
@@ -8493,7 +8571,7 @@ fn accessibility_live_group(
     let contrast_toggle = components::add(
         ui,
         components::Button::new(
-            RichText::new(if contrast { "[ on ]" } else { "[ off ]" })
+            RichText::new(if contrast { "on" } else { "off" })
                 .size(m::TYPE_SMALL)
                 .color(if contrast { t.accent } else { t.muted }),
         ),
@@ -8547,7 +8625,7 @@ fn accessibility_live_group(
     let reduced_toggle = components::add(
         ui,
         components::Button::new(
-            RichText::new(if on { "[ on ]" } else { "[ off ]" })
+            RichText::new(if on { "on" } else { "off" })
                 .size(m::TYPE_SMALL)
                 .color(if on { t.accent } else { t.muted }),
         ),
@@ -8662,7 +8740,7 @@ fn voice_audio_group(
     settings_label(ui, "output volume", Some("simple"), t);
     components::row(ui, |ui| {
         let current = state.voice.output_volume_percent.min(200);
-        if option_button(ui, "[ - ]", "decrease output volume", false, t).clicked() && current > 0 {
+        if option_button(ui, "−", "decrease output volume", false, t).clicked() && current > 0 {
             let next = current.saturating_sub(10);
             state.voice.output_volume_percent = next;
             actions.push(Action::SetOutputVolume(next));
@@ -8673,8 +8751,7 @@ fn voice_audio_group(
                 .size(m::TYPE_SMALL)
                 .color(t.text),
         );
-        if option_button(ui, "[ + ]", "increase output volume", false, t).clicked() && current < 200
-        {
+        if option_button(ui, "+", "increase output volume", false, t).clicked() && current < 200 {
             let next = (current + 10).min(200);
             state.voice.output_volume_percent = next;
             actions.push(Action::SetOutputVolume(next));
@@ -8728,8 +8805,7 @@ fn voice_audio_group(
     settings_label(ui, "input sensitivity", Some("simple"), t);
     components::row(ui, |ui| {
         let current = state.voice.input.sensitivity_percent.min(100);
-        if option_button(ui, "[ - ]", "lower input sensitivity", false, t).clicked() && current > 0
-        {
+        if option_button(ui, "−", "lower input sensitivity", false, t).clicked() && current > 0 {
             let settings = ovvc_ipc::VoiceInputSettings {
                 sensitivity_percent: current.saturating_sub(10),
                 ..state.voice.input.clone()
@@ -8742,9 +8818,7 @@ fn voice_audio_group(
                 .size(m::TYPE_SMALL)
                 .color(t.text),
         );
-        if option_button(ui, "[ + ]", "raise input sensitivity", false, t).clicked()
-            && current < 100
-        {
+        if option_button(ui, "+", "raise input sensitivity", false, t).clicked() && current < 100 {
             let settings = ovvc_ipc::VoiceInputSettings {
                 sensitivity_percent: (current + 10).min(100),
                 ..state.voice.input.clone()
@@ -8767,9 +8841,9 @@ fn voice_audio_group(
         if option_button(
             ui,
             if gate {
-                "[ noise gate: on ]"
+                "noise gate on"
             } else {
-                "[ noise gate: off ]"
+                "noise gate off"
             },
             "noise gate",
             gate,
@@ -8786,11 +8860,7 @@ fn voice_audio_group(
         let agc = state.voice.input.agc;
         if option_button(
             ui,
-            if agc {
-                "[ auto gain: on ]"
-            } else {
-                "[ auto gain: off ]"
-            },
+            if agc { "auto gain on" } else { "auto gain off" },
             "automatic gain",
             agc,
             t,
@@ -8807,9 +8877,9 @@ fn voice_audio_group(
         if option_button(
             ui,
             if aec {
-                "[ echo cancel: on ]"
+                "echo cancel on"
             } else {
-                "[ echo cancel: off ]"
+                "echo cancel off"
             },
             "echo cancellation",
             aec,
@@ -8827,9 +8897,9 @@ fn voice_audio_group(
         if option_button(
             ui,
             if push_to_mute {
-                "[ push-to-mute: on ]"
+                "push-to-mute on"
             } else {
-                "[ push-to-mute: off ]"
+                "push-to-mute off"
             },
             "push-to-mute",
             push_to_mute,
@@ -8847,9 +8917,9 @@ fn voice_audio_group(
         if option_button(
             ui,
             if priority {
-                "[ priority: on ]"
+                "priority on"
             } else {
-                "[ priority: off ]"
+                "priority off"
             },
             "priority speaker",
             priority,
@@ -8890,11 +8960,7 @@ fn voice_audio_group(
         let on = state.voice.mic_test;
         if option_button(
             ui,
-            if on {
-                "[ mic test: on ]"
-            } else {
-                "[ mic test: off ]"
-            },
+            if on { "mic test on" } else { "mic test off" },
             "microphone loopback test",
             on,
             t,
@@ -8953,68 +9019,20 @@ fn voice_camera_group(
         });
         components::label(
             ui,
-            RichText::new("asks the camera for this mode; the driver may clamp it")
+            RichText::new("choose the camera; quality is automatic")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
         );
         row_divider(ui, t);
 
-        settings_label(ui, "camera resolution", Some("simple"), t);
-        components::wrapped_row(ui, |ui| {
-            components::row_gap(ui, 4.0);
-            for (width, height, label) in [
-                (640u32, 480u32, "480p"),
-                (1280, 720, "720p"),
-                (1920, 1080, "1080p"),
-            ] {
-                let selected = options.camera_width == width && options.camera_height == height;
-                let response = option_button(
-                    ui,
-                    label,
-                    &format!("camera resolution: {label}"),
-                    selected,
-                    t,
-                );
-                if response.clicked() {
-                    update_video_options(state, actions, |options| {
-                        options.camera_width = width;
-                        options.camera_height = height;
-                    });
-                }
-            }
-        });
+        settings_label(ui, "camera quality", Some("automatic"), t);
         components::label(
             ui,
-            RichText::new("even sizes; the camera reports what it chose")
-                .size(m::TYPE_MICRO)
-                .color(t.muted),
-        );
-        row_divider(ui, t);
-
-        settings_label(ui, "camera frame rate", Some("simple"), t);
-        components::wrapped_row(ui, |ui| {
-            components::row_gap(ui, 4.0);
-            for fps in [15u32, 30, 60] {
-                let selected = options.camera_fps == fps;
-                let response = option_button(
-                    ui,
-                    &format!("{fps} fps"),
-                    &format!("camera frame rate: {fps} fps"),
-                    selected,
-                    t,
-                );
-                if response.clicked() {
-                    update_video_options(state, actions, |options| {
-                        options.camera_fps = fps;
-                    });
-                }
-            }
-        });
-        components::label(
-            ui,
-            RichText::new("a live camera restarts when its mode changes")
-                .size(m::TYPE_MICRO)
-                .color(t.muted),
+            RichText::new(
+                "resolution adjusts between 480p and 1080p to keep at least 15 fps and low delay; every camera is shown at 16:9.",
+            )
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
         );
         row_divider(ui, t);
 
@@ -9125,9 +9143,9 @@ fn voice_screen_group(
         let response = option_button(
             ui,
             if options.screen_cursor {
-                "[ cursor: on ]"
+                "cursor on"
             } else {
-                "[ cursor: off ]"
+                "cursor off"
             },
             "share the mouse pointer",
             options.screen_cursor,
@@ -9167,11 +9185,7 @@ fn voice_screen_group(
             let audio_on = options.screen_audio;
             if option_button(
                 ui,
-                if audio_on {
-                    "[ audio: on ]"
-                } else {
-                    "[ audio: off ]"
-                },
+                if audio_on { "audio on" } else { "audio off" },
                 "share audio",
                 audio_on,
                 t,
@@ -9200,7 +9214,7 @@ fn voice_screen_group(
                 video_preview(ui, &texture, t);
                 if option_button(
                     ui,
-                    "[ fullscreen ]",
+                    "fullscreen",
                     "show the shared screen fullscreen",
                     false,
                     t,
@@ -9269,11 +9283,7 @@ fn voice_encoding_group(
         .unwrap_or(false);
     if option_button(
         ui,
-        if on {
-            "[ hardware: on ]"
-        } else {
-            "[ hardware: off ]"
-        },
+        if on { "hardware on" } else { "hardware off" },
         "hardware acceleration",
         on,
         t,
@@ -9357,7 +9367,7 @@ fn keybinds_live_group(
     settings_label(ui, "push-to-talk key", Some("live"), t);
     components::row(ui, |ui| {
         settings_value(ui, "F8", t);
-        if option_button(ui, "[ open voice ]", "open the voice settings", false, t).clicked() {
+        if option_button(ui, "open voice", "open the voice settings", false, t).clicked() {
             state.settings_tab = SettingsTab::VoiceVideo;
         }
     });
@@ -9463,7 +9473,7 @@ fn advanced_links_group(
         ui,
         Icon::Network,
         "network map",
-        "Show the peer map",
+        "Show the network map",
         true,
         t,
     )
@@ -9473,7 +9483,7 @@ fn advanced_links_group(
     }
     components::label(
         ui,
-        RichText::new("swarms and peers across this commune")
+        RichText::new("how this commune connects")
             .size(m::TYPE_SMALL)
             .color(t.muted),
     );
@@ -9710,7 +9720,7 @@ fn network_address_group(
         components::add(
             ui,
             components::TextField::singleline(&mut state.network_dial)
-                .hint_text("optional, for a peer that cannot be discovered")
+                .hint_text("optional, for a device that cannot be discovered")
                 .desired_width(field_width)
                 .frame(field_frame(t)),
         )
@@ -9726,14 +9736,14 @@ fn network_address_group(
         components::add(
             ui,
             components::TextField::singleline(&mut state.network_relay)
-                .hint_text("optional, /ip4/<relay>/tcp/4001/p2p/<peer id>")
+                .hint_text("optional, /ip4/<relay>/tcp/4001/p2p/<device id>")
                 .desired_width(field_width)
                 .frame(field_frame(t)),
         )
         .labelled_by(label.id);
         components::label(ui,
             RichText::new(
-                "a relay can carry the connection when peers cannot connect directly; ovvc runs no relay service, so leave this empty unless you have one.",
+                "a relay can carry the connection when people cannot connect directly; ovvc runs no relay service, so leave this empty unless you have one.",
             )
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -9743,26 +9753,26 @@ fn network_address_group(
         #[cfg(feature = "unbacked-ui")]
         {
             settings_label(ui, "mDNS", Some("advanced"), t);
-            settings_value(ui, "[ off ]", t);
+            settings_value(ui, "off", t);
             row_divider(ui, t);
 
             settings_label(ui, "relay only", Some("expert"), t);
-            settings_value(ui, "[ not implemented ]", t);
+            settings_value(ui, "not implemented", t);
             row_divider(ui, t);
 
             settings_label(ui, "hide my IP", Some("expert"), t);
-            settings_value(ui, "[ not implemented ]", t);
+            settings_value(ui, "not implemented", t);
             row_divider(ui, t);
         }
 
         settings_label(
             ui,
-            "peers",
+            "devices",
             Some(detail_tag(DetailItem::NetworkAddresses)),
             t,
         );
         if state.connection.is_some() {
-            settings_value(ui, &connection_facts(state).peer_label(), t);
+            settings_value(ui, &connection_facts(state).device_label(), t);
         } else {
             settings_value(ui, "(not reported yet)", t);
         }
@@ -9838,7 +9848,7 @@ fn plugins_group(
     row_divider(ui, t);
 
     settings_label(ui, "available", Some("simple"), t);
-    settings_value(ui, "[ browse plugin directory ]", t);
+    settings_value(ui, "browse plugin directory", t);
     row_divider(ui, t);
 
     settings_label(ui, "permissions", Some("advanced"), t);
@@ -9850,7 +9860,7 @@ fn plugins_group(
     row_divider(ui, t);
 
     settings_label(ui, "sandbox", Some("expert"), t);
-    settings_value(ui, "[ not implemented ]", t);
+    settings_value(ui, "not implemented", t);
     row_divider(ui, t);
 }
 
@@ -10070,29 +10080,13 @@ fn setup_step_content(
                     .hint_text("enter a display name"),
             );
             row_divider(ui, t);
-
-            settings_label(ui, "identity key", Some("read only"), t);
-            settings_value(
-                ui,
-                &state
-                    .identity
-                    .map(|author| short_id(&author.to_string()))
-                    .unwrap_or_else(|| "not generated yet".to_string()),
-                t,
-            );
             components::label(
                 ui,
                 RichText::new(
-                    "your key is generated locally. nothing is sent anywhere during setup.",
+                    "your profile stays on this device. you can change these later in settings.",
                 )
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
-            );
-            row_divider(ui, t);
-            components::label(ui,
-                RichText::new("next is disabled until a display name is entered. no name or presence is prefilled.")
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
             );
         }
         WizardStep::Commune => {
@@ -10109,7 +10103,7 @@ fn setup_step_content(
                 for choice in [WizardCommune::Create, WizardCommune::Join] {
                     let selected = state.wizard_commune == choice;
                     let mut button = components::Button::new(
-                        RichText::new(format!("[ {} ]", choice.label()))
+                        RichText::new(choice.label())
                             .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
                     );
@@ -10246,7 +10240,7 @@ fn setup_step_content(
                 for (index, preset) in theme::Preset::all().iter().enumerate() {
                     let selected = state.wizard_theme_index == Some(index);
                     let mut button = components::Button::new(
-                        RichText::new(format!("[ {} ]", preset.label()))
+                        RichText::new(preset.label())
                             .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
                     );
@@ -10304,11 +10298,11 @@ fn setup_step_content(
             #[cfg(feature = "unbacked-ui")]
             {
                 settings_label(ui, "camera", Some("advanced"), t);
-                settings_value(ui, "[ no camera ]  [ choose ]", t);
+                settings_value(ui, "no camera", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "noise suppression", Some("advanced"), t);
-                settings_value(ui, "[ off ]", t);
+                settings_value(ui, "off", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "video quality", Some("advanced"), t);
@@ -10362,7 +10356,7 @@ fn setup_step_content(
                 components::TextField::singleline(&mut state.network_dial)
                     .frame(field_frame(t))
                     .desired_width(320.0)
-                    .hint_text("optional, for a peer that cannot be discovered"),
+                    .hint_text("optional, for a device that cannot be discovered"),
             );
             row_divider(ui, t);
 
@@ -10372,7 +10366,7 @@ fn setup_step_content(
                 components::TextField::singleline(&mut state.network_relay)
                     .frame(field_frame(t))
                     .desired_width(320.0)
-                    .hint_text("/ip4/<relay>/tcp/4001/p2p/<peer id>"),
+                    .hint_text("/ip4/<relay>/tcp/4001/p2p/<device id>"),
             );
             components::label(ui,
                 RichText::new(
@@ -10386,15 +10380,15 @@ fn setup_step_content(
             #[cfg(feature = "unbacked-ui")]
             {
                 settings_label(ui, "mDNS", Some("advanced"), t);
-                settings_value(ui, "[ off ]", t);
+                settings_value(ui, "off", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "relay only", Some("expert"), t);
-                settings_value(ui, "[ not implemented ]", t);
+                settings_value(ui, "not implemented", t);
                 row_divider(ui, t);
 
                 settings_label(ui, "hide my IP", Some("expert"), t);
-                settings_value(ui, "[ not implemented ]", t);
+                settings_value(ui, "not implemented", t);
                 row_divider(ui, t);
             }
 
@@ -10409,7 +10403,7 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "available", Some("simple"), t);
-            settings_value(ui, "[ browse the plugin directory ]", t);
+            settings_value(ui, "browse the plugin directory", t);
             row_divider(ui, t);
 
             settings_label(ui, "permissions", Some("advanced"), t);
@@ -10417,7 +10411,7 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "sandbox", Some("expert"), t);
-            settings_value(ui, "[ not implemented ]", t);
+            settings_value(ui, "not implemented", t);
             row_divider(ui, t);
         }
         WizardStep::Review => {
@@ -10526,9 +10520,7 @@ fn draw_setup_page(
                     if components::add(
                         ui,
                         components::Button::new(
-                            RichText::new("[x] cancel")
-                                .size(m::TYPE_SMALL)
-                                .color(t.muted),
+                            RichText::new("cancel").size(m::TYPE_SMALL).color(t.muted),
                         )
                         .frame(false),
                     )
@@ -10556,7 +10548,7 @@ fn draw_setup_page(
             components::centered_row(ui, |ui| {
                 let back_enabled = step.index() > 1;
                 let back =
-                    components::add_enabled(ui, back_enabled, components::Button::new("[<] back"));
+                    components::add_enabled(ui, back_enabled, components::Button::new("back"));
                 if tooltip(back, "Go to the previous step", t).clicked() {
                     state.wizard_step = Some(step.previous());
                 }
@@ -10567,7 +10559,7 @@ fn draw_setup_page(
                         let finish = components::add_enabled(
                             ui,
                             can_finish,
-                            components::Button::new("[>] finish"),
+                            components::Button::new("finish"),
                         );
                         if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
@@ -10586,11 +10578,8 @@ fn draw_setup_page(
                         }
                     } else {
                         let can_next = state.wizard_step_valid(step);
-                        let next = components::add_enabled(
-                            ui,
-                            can_next,
-                            components::Button::new("[>] next"),
-                        );
+                        let next =
+                            components::add_enabled(ui, can_next, components::Button::new("next"));
                         if tooltip(next, "Go to the next step", t).clicked() {
                             state.wizard_step = Some(step.next());
                         }
@@ -10673,20 +10662,25 @@ fn draw_setup_page(
         });
 }
 
+struct MapNodeColors {
+    title: Color32,
+    subtitle: Color32,
+    fill: Color32,
+    border: Color32,
+}
+
 fn map_node(
     painter: &egui::Painter,
     rect: egui::Rect,
     title: &str,
     subtitle: &str,
-    accent: Color32,
-    fill: Color32,
-    border: Color32,
+    colors: MapNodeColors,
 ) {
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, colors.fill);
     painter.rect_stroke(
         rect,
         egui::CornerRadius::ZERO,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0, colors.border),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -10694,7 +10688,7 @@ fn map_node(
         Align2::CENTER_TOP,
         title,
         FontId::monospace(m::TYPE_SMALL),
-        accent,
+        colors.title,
     );
     if !subtitle.is_empty() {
         painter.text(
@@ -10702,7 +10696,7 @@ fn map_node(
             Align2::CENTER_BOTTOM,
             subtitle,
             FontId::monospace(m::TYPE_MICRO),
-            border,
+            colors.subtitle,
         );
     }
 }

@@ -221,6 +221,12 @@ pub enum Icon {
     Up,
     Down,
     Warning,
+    /// A circled `i`, the info severity of an alert.
+    Info,
+    /// A circled tick, the success severity of an alert.
+    Success,
+    /// A circled cross, the error severity of an alert.
+    Error,
     Save,
     /// A list of problems, used for the status-bar error control and the
     /// errors dialog's clear action.
@@ -329,6 +335,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             line((2.0, 12.0), (7.0, 2.0));
             line((7.0, 6.0), (7.0, 9.0));
             fill_dot(7.0, 10.8, 0.8);
+        }
+        Icon::Info => {
+            dot(7.0, 7.0, 4.6);
+            fill_dot(7.0, 4.6, 0.8);
+            line((7.0, 6.4), (7.0, 9.8));
+        }
+        Icon::Success => {
+            dot(7.0, 7.0, 4.6);
+            line((4.4, 7.1), (6.2, 8.9));
+            line((6.2, 8.9), (9.7, 5.2));
+        }
+        Icon::Error => {
+            dot(7.0, 7.0, 4.6);
+            line((4.9, 4.9), (9.1, 9.1));
+            line((9.1, 4.9), (4.9, 9.1));
         }
         Icon::Members => {
             dot(5.0, 4.4, 2.0);

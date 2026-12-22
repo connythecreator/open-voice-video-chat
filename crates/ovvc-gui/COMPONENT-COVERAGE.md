@@ -24,6 +24,7 @@ the epoch not at all.
 | --- | --- | --- |
 | `Label`, `label`, `label_fit`, `paragraph`, `caption` | wrap or truncate policy, measured galley, width | `components/controls.rs`, `components/text.rs` |
 | `Button`, `button`, `TextButton`, `band_button`, `icon_action` | label fit, min size, interaction height, disabled reason, focus ring | `components/controls.rs`, `components/button.rs` |
+| `Alert` | severity colour and icon, standard/outlined/filled surface, title and body wrapping, action and dismiss chips, `AlertResponse` | `components/alert.rs` |
 | `TextField` | frame, padding, hint, desired width/rows, char limit, id salt | `components/controls.rs` |
 | `Toggle`, `checkbox` | label hit area, row height, checked state | `components/controls.rs` |
 | `ComboBox`, `Select` | selected text, width, stable id, menu-built listbox | `components/controls.rs` |
@@ -45,7 +46,8 @@ the epoch not at all.
   self-test proving the scanner catches each shape (multiline chains included).
 - `tests/component_behaviour.rs`: popup lifetime, open state, inside clicks,
   Escape, stable field ids, label fit, field width, NaN rejection, panel order,
-  scroll overflow, disabled button.
+  scroll overflow, disabled button, and the alert severity/variant mapping,
+  action and dismiss flags and body wrapping.
 - `tests/render.rs`: the real window at five sizes, the message band hover
   behaviour, and `the_reaction_menu_survives_the_pointer_crossing_into_its_items`
   for the band-pattern menu.

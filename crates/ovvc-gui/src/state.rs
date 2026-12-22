@@ -2282,7 +2282,7 @@ pub const PERMISSION_ROWS: [PermissionRow; 19] = [
     PermissionRow {
         bit: Permission::MANAGE_PEERS,
         name: "MANAGE_PEERS",
-        label: "manage peers",
+        label: "manage people",
         group: PermissionGroup::Administration,
         reserved: false,
     },

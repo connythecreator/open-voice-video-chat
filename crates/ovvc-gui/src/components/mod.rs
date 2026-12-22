@@ -40,6 +40,9 @@ pub use text::Fit;
 mod button;
 pub use button::{TextButton, band_button, icon_action};
 
+mod alert;
+pub use alert::{Alert, AlertResponse, AlertSeverity, AlertVariant};
+
 pub mod containers;
 pub use containers::{
     Area, CentralPanel, Panel, Scroll, Window, actions_row, centered_column, centered_row, column,

@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ovvc_audio::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
@@ -76,6 +76,84 @@ const EVENT_CAPACITY: usize = 512;
 /// is dropped. Video has its own broadcast so a 4 MiB frame cannot push chat,
 /// control or voice events out of the shared ring or pin gigabytes of them.
 const VIDEO_FRAME_RING_CAPACITY: usize = 8;
+
+/// The camera resolutions the auto-optimiser may choose, largest first.
+///
+/// Every entry is 16:9 (854x480 is the standard 480p 16:9 mode). The ladder
+/// trades resolution for a steady rate; it never changes the shape the call
+/// renders, because the GUI crops every camera to 16:9.
+const CAMERA_LADDER: [(u32, u32); 4] = [(1920, 1080), (1280, 720), (960, 540), (854, 480)];
+
+/// Below this the camera is visibly choppy; the optimiser steps resolution
+/// down rather than let the call run under it.
+const CAMERA_MIN_FPS: f32 = 14.5;
+
+/// Encoder enqueue-to-packet time above this makes the call feel delayed even
+/// when the frame rate is healthy.
+const CAMERA_MAX_LATENCY_MS: u64 = 100;
+
+/// Room to improve before the optimiser climbs back up, measured against the
+/// minimum so a mode that sits exactly on 15 fps does not oscillate.
+const CAMERA_COMFORT_FPS: f32 = 18.0;
+const CAMERA_COMFORT_LATENCY_MS: u64 = 50;
+
+/// A step down may repeat after this; a step up needs a longer steady spell.
+const CAMERA_STEP_DOWN_COOLDOWN: Duration = Duration::from_secs(2);
+const CAMERA_STEP_UP_AFTER: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy)]
+struct AutoCamera {
+    rung: usize,
+    last_step: Instant,
+    good_since: Option<Instant>,
+}
+
+fn camera_rung(_width: u32, height: u32) -> usize {
+    CAMERA_LADDER
+        .iter()
+        .position(|(_, h)| *h == height)
+        .or_else(|| CAMERA_LADDER.iter().position(|(_, h)| *h <= height))
+        .unwrap_or(CAMERA_LADDER.len() - 1)
+}
+
+/// Decide whether the auto-optimiser should move the camera to a new rung.
+///
+/// Extracted from the async method so the hysteresis is testable without a
+/// camera: one rung at a time, a cooldown after every change, and a sustained
+/// spell of comfort before climbing back up.
+fn camera_decision(
+    state: &mut AutoCamera,
+    fps: f32,
+    latency_ms: u64,
+    now: Instant,
+) -> Option<usize> {
+    if now.saturating_duration_since(state.last_step) < CAMERA_STEP_DOWN_COOLDOWN {
+        return None;
+    }
+    if fps < CAMERA_MIN_FPS || latency_ms > CAMERA_MAX_LATENCY_MS {
+        state.good_since = None;
+        if state.rung + 1 < CAMERA_LADDER.len() {
+            state.rung += 1;
+            state.last_step = now;
+            Some(state.rung)
+        } else {
+            None
+        }
+    } else if fps >= CAMERA_COMFORT_FPS && latency_ms <= CAMERA_COMFORT_LATENCY_MS {
+        let good = *state.good_since.get_or_insert(now);
+        if now.saturating_duration_since(good) >= CAMERA_STEP_UP_AFTER && state.rung > 0 {
+            state.rung -= 1;
+            state.last_step = now;
+            state.good_since = None;
+            Some(state.rung)
+        } else {
+            None
+        }
+    } else {
+        state.good_since = None;
+        None
+    }
+}
 
 /// How many RTC events one call or the shared pump may buffer.
 ///
@@ -511,6 +589,8 @@ pub struct Daemon {
     video_options: Mutex<VideoOptions>,
     /// What each running capture actually opened, for `Op::GetVideoStatus`.
     video_status: Mutex<HashMap<(GuildId, ChannelId), VideoStatus>>,
+    /// The current auto-optimiser rung for each call's camera.
+    video_auto: Mutex<HashMap<(GuildId, ChannelId), AutoCamera>>,
     /// Next video service generation, matching the audio rule.
     video_generation: AtomicU64,
     /// Serialises start and stop, so two concurrent IPC requests cannot each
@@ -947,6 +1027,7 @@ impl Daemon {
             video: tokio::sync::Mutex::new(HashMap::new()),
             video_options,
             video_status: Mutex::new(HashMap::new()),
+            video_auto: Mutex::new(HashMap::new()),
             video_generation: AtomicU64::new(0),
             video_control: tokio::sync::Mutex::new(()),
             video_events,
@@ -1977,7 +2058,15 @@ impl Daemon {
         }
         self.stop_video_locked(guild_id, channel_id).await;
         let generation = self.video_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let options = self.video_options();
+        let mut options = self.video_options();
+        if source == VideoSourceKind::Camera {
+            // The optimiser owns the mode. Start at 720p/30 with headroom
+            // rather than inheriting an old 4:3 or 1080p settings choice; the
+            // ladder climbs to 1080p only after the rate proves it can.
+            options.camera_width = 1280;
+            options.camera_height = 720;
+            options.camera_fps = options.camera_fps.max(30);
+        }
         let config = video_service_config(guild_id, channel_id, source, generation, &options);
         let (handle, thread) = crate::video::spawn(config, self.video_events.clone())?;
         self.video.lock().await.insert(
@@ -2185,6 +2274,18 @@ impl Daemon {
                         },
                     );
                 }
+                if source == VideoSourceKind::Camera
+                    && let Ok(mut states) = self.video_auto.lock()
+                {
+                    states.insert(
+                        (envelope.guild_id, envelope.channel_id),
+                        AutoCamera {
+                            rung: camera_rung(width, height),
+                            last_step: Instant::now(),
+                            good_since: None,
+                        },
+                    );
+                }
                 self.publish_video_flag(envelope.guild_id, envelope.channel_id, source, true)
                     .await;
             }
@@ -2207,12 +2308,20 @@ impl Daemon {
                 )
                 .await;
             }
-            VideoServiceEvent::Stats { latency_ms } => {
+            VideoServiceEvent::Stats { latency_ms, fps } => {
                 // Keep audio in step with the encoder: a video frame reaches
                 // the picture only after this much encoding and queueing, so
                 // playing audio immediately would run it ahead.
                 self.set_audio_playback_delay(envelope.guild_id, envelope.channel_id, latency_ms)
                     .await;
+                self.optimize_camera(
+                    envelope.guild_id,
+                    envelope.channel_id,
+                    source,
+                    fps,
+                    latency_ms,
+                )
+                .await;
             }
             VideoServiceEvent::Error(error) => {
                 self.report(
@@ -2282,6 +2391,60 @@ impl Daemon {
         }
     }
 
+    /// Trade camera resolution for a steady frame rate.
+    ///
+    /// The service reports once a second with the units it actually emitted
+    /// and the encoder's latency. The ladder is walked one rung at a time,
+    /// with a cooldown after each change: a call that drops below 15 fps or
+    /// spends more than 100 ms in the encoder steps down, while a call with
+    /// real headroom climbs back up after six steady seconds. The shape never
+    /// changes; only the resolution, and every rung is 16:9.
+    async fn optimize_camera(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        source: VideoSourceKind,
+        fps: f32,
+        latency_ms: u64,
+    ) {
+        if source != VideoSourceKind::Camera {
+            return;
+        }
+        let now = Instant::now();
+        let current = self.video_options();
+        let target = {
+            let mut states = match self.video_auto.lock() {
+                Ok(states) => states,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let state = states.entry((guild_id, channel_id)).or_insert(AutoCamera {
+                rung: camera_rung(current.camera_width, current.camera_height),
+                last_step: now,
+                good_since: None,
+            });
+            camera_decision(state, fps, latency_ms, now)
+        };
+        let Some(rung) = target else {
+            return;
+        };
+        let (width, height) = CAMERA_LADDER[rung];
+        let mut options = self.video_options();
+        if (options.camera_width, options.camera_height) == (width, height) {
+            return;
+        }
+        options.camera_width = width;
+        options.camera_height = height;
+        options.camera_fps = options.camera_fps.max(30);
+        if let Err(error) = self.set_video_options(options).await {
+            self.report(
+                ErrorClass::Operational,
+                Some(guild_id),
+                "video capture",
+                format!("could not apply the automatic camera quality: {error}"),
+            );
+        }
+    }
+
     /// Fragment one local access unit, show it locally and send it to the
     /// call's media neighbours.
     #[allow(clippy::too_many_arguments)]
@@ -2296,10 +2459,24 @@ impl Daemon {
         keyframe: bool,
         payload: Vec<u8>,
     ) {
+        let local = self.client.author_id();
+        // Show the local frame before touching the network or the call lock.
+        // The self-view must not wait for a transport write; a slow peer would
+        // otherwise delay the picture the local member is looking at.
+        self.emit_video_frame(
+            guild_id,
+            channel_id,
+            local,
+            source,
+            timestamp_ms,
+            width,
+            height,
+            keyframe,
+            payload.clone(),
+        );
         let Some(call) = self.call_snapshot(guild_id, channel_id).await else {
             return;
         };
-        let local = self.client.author_id();
         if self.udp_enabled() {
             self.send_udp_video(
                 guild_id,
@@ -2314,17 +2491,6 @@ impl Daemon {
                 &payload,
             )
             .await;
-            self.emit_video_frame(
-                guild_id,
-                channel_id,
-                local,
-                source,
-                timestamp_ms,
-                width,
-                height,
-                keyframe,
-                payload,
-            );
             return;
         }
         if self.rtc_enabled() {
@@ -2343,17 +2509,6 @@ impl Daemon {
                 &payload,
             )
             .await;
-            self.emit_video_frame(
-                guild_id,
-                channel_id,
-                local,
-                source,
-                timestamp_ms,
-                width,
-                height,
-                keyframe,
-                payload,
-            );
             return;
         }
         let kind = match source {
@@ -2408,17 +2563,6 @@ impl Daemon {
         {
             counter.seq = seq;
         }
-        self.emit_video_frame(
-            guild_id,
-            channel_id,
-            local,
-            source,
-            timestamp_ms,
-            width,
-            height,
-            keyframe,
-            payload,
-        );
         for fragment in fragments {
             self.route_video_fragment(
                 guild_id,

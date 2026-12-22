@@ -394,7 +394,7 @@ fn draw_footer(
                 });
                 if !policy_block {
                     let retry = widgets::tooltip(
-                        widgets::bordered_button(ui, "[r] retry", t, Tone::Primary),
+                        widgets::bordered_button(ui, "retry", t, Tone::Primary),
                         "Try the failed stage again",
                         t,
                     );
@@ -414,7 +414,7 @@ fn draw_footer(
                 });
                 if offline_ok {
                     let offline = widgets::tooltip(
-                        widgets::bordered_button(ui, "[>] open offline", t, Tone::Normal),
+                        widgets::bordered_button(ui, "open offline", t, Tone::Normal),
                         "Open without the commune. Direct messages stay unsynced.",
                         t,
                     );
@@ -424,7 +424,7 @@ fn draw_footer(
                     components::space(ui, 8.0);
                 }
                 let quit = widgets::tooltip(
-                    widgets::bordered_button(ui, "[x] quit", t, Tone::Quiet),
+                    widgets::bordered_button(ui, "quit", t, Tone::Quiet),
                     "Quit before the main window opens",
                     t,
                 );
@@ -523,12 +523,12 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
                 .selected_channel
                 .and_then(|id| state.channels.iter().find(|channel| channel.id == id));
             let base = if let Some(channel) = channel {
-                format!("syncing commune #{}", channel.name)
+                format!("joining #{}", channel.name)
             } else if let Some(guild) = state
                 .selected_guild
                 .and_then(|id| state.guilds.iter().find(|guild| guild.id == id))
             {
-                format!("syncing commune {}", guild.name)
+                format!("joining {}", guild.name)
             } else {
                 "starting up".to_string()
             };
@@ -612,11 +612,11 @@ mod tests {
             now,
         );
 
-        assert_eq!(current_action(&startup, &state), "syncing commune #general");
+        assert_eq!(current_action(&startup, &state), "joining #general");
         startup.set_details(true);
         assert_eq!(
             current_action(&startup, &state),
-            "syncing commune #general, 3 channels"
+            "joining #general, 3 channels"
         );
     }
 

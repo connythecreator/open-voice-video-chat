@@ -13,7 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use egui::{Context, Id, Rect, Ui};
 
 fn epoch_id() -> Id {
-    Id::unique("ovvc.layout.epoch")
+    Id::unique("ovvc.layout.generation")
 }
 
 fn screen_id() -> Id {

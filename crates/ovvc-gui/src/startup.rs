@@ -698,7 +698,7 @@ impl Startup {
 
     fn scan_plugins(&mut self) {
         if self.plugins.allowed == 0 {
-            self.stages[Stage::Plugins.index()] = StageState::Done("0 allowed".to_string());
+            self.stages[Stage::Plugins.index()] = StageState::Done("none".to_string());
             self.log_ok("plugins", "policy allows no plugins");
             return;
         }
@@ -951,7 +951,7 @@ mod tests {
         );
         assert_eq!(
             startup.stage(Stage::Plugins),
-            &StageState::Done("0 allowed".into())
+            &StageState::Done("none".into())
         );
         assert_eq!(startup.stage(Stage::Commune), &StageState::Active);
         assert_eq!(startup.stage(Stage::Dms), &StageState::Pending);
