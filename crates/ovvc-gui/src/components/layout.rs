@@ -30,17 +30,26 @@ impl Epoch {
     }
 }
 
-/// Advance the layout epoch after a real input or viewport change.
+/// Advance the layout epoch after an event that can change layout or a
+/// viewport change.
 ///
-/// Called once at the start of every frame. Pointer movement, clicks, keys,
-/// scrolling and a resize all count. A frame with no input leaves the epoch
-/// alone, so components reuse their cached layout. Daemon-driven content
-/// changes are handled by including the content hash in each component's key,
-/// not by bumping this epoch.
+/// Called once at the start of every frame. A click, key, text edit, scroll or
+/// resize counts. Hover movement does not: it repaints, but it cannot change a
+/// component's measured rectangles, so an epoch bump there would recompute
+/// every layout while the pointer moves across the window. A frame with no
+/// such event leaves the epoch alone. Daemon-driven content changes are part
+/// of each component's cache key, not this epoch.
 pub fn observe(ctx: &Context) {
     let screen = ctx.input(|input| input.viewport().inner_rect);
     let previous_screen = ctx.data(|data| data.get_temp::<Option<Rect>>(screen_id()));
-    let has_events = ctx.input(|input| !input.events.is_empty());
+    let has_events = ctx.input(|input| {
+        input.events.iter().any(|event| {
+            !matches!(
+                event,
+                egui::Event::PointerMoved(_) | egui::Event::PointerGone
+            )
+        })
+    });
     if has_events || previous_screen != Some(screen) {
         ctx.data_mut(|data| {
             let next = data
@@ -132,14 +141,45 @@ mod tests {
         };
         draw(&ctx, egui::RawInput::default());
         let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        draw(&ctx, input);
+        assert_eq!(
+            count.get(),
+            2,
+            "an input event did not invalidate the layout"
+        );
+    }
+
+    #[test]
+    fn hover_movement_does_not_invalidate_the_cache() {
+        let ctx = Context::default();
+        let count = Cell::new(0);
+        let draw = |ctx: &Context, input: egui::RawInput| {
+            let mut output = ctx.run_ui(input, |ui| {
+                observe(ui.ctx());
+                cached(ui, Id::unique("probe"), "same", || {
+                    count.set(count.get() + 1);
+                    7
+                });
+            });
+            output.textures_delta.clear();
+        };
+        draw(&ctx, egui::RawInput::default());
+        let mut input = egui::RawInput::default();
         input
             .events
             .push(egui::Event::PointerMoved(egui::pos2(4.0, 4.0)));
         draw(&ctx, input);
         assert_eq!(
             count.get(),
-            2,
-            "an input event did not invalidate the layout"
+            1,
+            "hover movement recomputed the layout instead of only repainting"
         );
     }
 
