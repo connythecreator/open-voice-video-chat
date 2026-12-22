@@ -248,7 +248,7 @@ pub(super) fn draw_network_map_page(
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
-            if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
+            if icon_text_button(ui, Icon::Retry, "refresh", "Refresh this screen", t).clicked() {
                 actions.push(Action::Refresh);
             }
             components::space(&mut panel_ui, 6.0);

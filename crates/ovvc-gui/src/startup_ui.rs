@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::components;
 use crate::loading;
 use crate::metrics as m;
-use crate::widgets::{self, StageTone, Tone};
+use crate::widgets::{self, Icon, StageTone, Tone};
 use egui::{Align, Layout, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2};
 
 use crate::startup::{Failure, Phase, Stage, StageState, Startup, StartupAction};
@@ -274,9 +274,9 @@ fn draw_failure_header(
         components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
             components::space(ui, 16.0);
             let (icon, label, help) = if startup.details_open() {
-                ("^", "hide details", "Hide the startup log")
+                (Icon::Up, "hide details", "Hide the startup log")
             } else {
-                ("i", "details", "Show the startup log")
+                (Icon::Info, "details", "Show the startup log")
             };
             if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                 actions.push(StartupAction::ToggleDetails);
@@ -434,9 +434,9 @@ fn draw_footer(
             }
             Phase::Slow => {
                 let (icon, label, help) = if startup.details_open() {
-                    ("^", "hide details", "Hide the startup log")
+                    (Icon::Up, "hide details", "Hide the startup log")
                 } else {
-                    ("i", "details", "Show the startup log")
+                    (Icon::Info, "details", "Show the startup log")
                 };
                 if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
@@ -445,7 +445,7 @@ fn draw_footer(
                     components::space(ui, 16.0);
                     if widgets::icon_text_button(
                         ui,
-                        "x",
+                        Icon::Close,
                         "cancel",
                         "Stop waiting and choose retry or open offline",
                         t,
@@ -457,7 +457,7 @@ fn draw_footer(
                     components::space(ui, 12.0);
                     if widgets::icon_text_button(
                         ui,
-                        ">",
+                        Icon::Next,
                         "open offline",
                         "Open without the commune. Direct messages stay unsynced.",
                         t,
@@ -470,9 +470,9 @@ fn draw_footer(
             }
             Phase::Loading => {
                 let (icon, label, help) = if startup.details_open() {
-                    ("^", "hide details", "Hide the startup log")
+                    (Icon::Up, "hide details", "Hide the startup log")
                 } else {
-                    ("i", "details", "Show the startup log")
+                    (Icon::Info, "details", "Show the startup log")
                 };
                 if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
@@ -481,7 +481,7 @@ fn draw_footer(
                     components::space(ui, 12.0);
                     if widgets::icon_text_button(
                         ui,
-                        "c",
+                        Icon::Copy,
                         "copy log",
                         "Copy the startup log to the clipboard",
                         t,
@@ -495,7 +495,7 @@ fn draw_footer(
                     components::space(ui, 16.0);
                     if widgets::icon_text_button(
                         ui,
-                        "x",
+                        Icon::Close,
                         "quit",
                         "Quit before the main window opens",
                         t,

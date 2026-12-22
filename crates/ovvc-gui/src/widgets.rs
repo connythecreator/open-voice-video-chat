@@ -649,49 +649,16 @@ fn icon_button_inner(
     tooltip(response, tooltip_text, t)
 }
 
-/// A terminal icon button: a 24 by 24 bordered cell with an ASCII glyph.
-///
-/// The glyph is a short token (`+`, `x`, `>`, `M`, `c`) rather than a drawn
-/// pictogram, so it keeps the Hack terminal look. The tooltip is the
+/// An icon-with-label action, sharing the icon button's hover and focus
+/// treatment. The tooltip is the accessible description.
 pub fn icon_text_button(
     ui: &mut Ui,
-    icon: &str,
+    icon: Icon,
     label: &str,
     tooltip_text: &str,
     t: &Palette,
 ) -> Response {
-    let text = format!("[{icon}] {label}");
-    let font = FontId::monospace(m::TYPE_SMALL);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
-    let padding = vec2(5.0, 2.0);
-    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_role(egui::accesskit::Role::Button);
-        node.set_label(text.clone());
-        node.set_description(tooltip_text);
-    });
-    if ui.is_rect_visible(rect) {
-        let hover = ui.ctx().animate_bool_with_time(
-            response.id.with("hover"),
-            response.hovered(),
-            crate::motion::state_time(ui.ctx()),
-        );
-        let (fill, foreground) = if response.is_pointer_button_down_on() {
-            (t.select_bg, t.select_fg)
-        } else {
-            (
-                crate::motion::blend(Color32::TRANSPARENT, t.hover, hover),
-                t.bright,
-            )
-        };
-        let painter = ui.painter();
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
-        painter.galley(rect.min + padding, galley, foreground);
-    }
-    focus_ring(ui, &response, t);
-    tooltip(response, tooltip_text, t)
+    icon_button_inner(ui, icon, label, tooltip_text, true, None, t)
 }
 
 /// Attach an 11px terminal tooltip to a response after the theme's delay.
@@ -1059,7 +1026,7 @@ mod tests {
             let _ = icon_button(ui, Icon::Add, "create commune", "Create a commune", &t);
             let _ = icon_button(ui, Icon::Close, "close", "Close this panel", &t);
             let _ = icon_button_colored(ui, Icon::Errors, "3 open", "Errors", t.red, &t);
-            let _ = icon_text_button(ui, "c", "copy", "Copy the invite code", &t);
+            let _ = icon_text_button(ui, Icon::Copy, "copy", "Copy the invite code", &t);
         });
         for tone in [
             Tone::Normal,

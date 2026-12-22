@@ -191,23 +191,23 @@ pub(super) fn draw_diagnostics_page(
                     section_header(ui, "actions", t);
                     components::wrapped_row(ui, |ui| {
                         if let Some(log) = &state.error_log
-                            && icon_text_button(ui, "c", "copy log path", "Copy the log path", t).clicked()
+                            && icon_text_button(ui, Icon::Copy, "copy log path", "Copy the log path", t).clicked()
                         {
                             ui.ctx().copy_text(log.clone());
                             state.notice = Some("log path copied".to_string());
                         }
-                        if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
+                        if icon_text_button(ui, Icon::Retry, "refresh", "Refresh this screen", t).clicked() {
                             actions.push(Action::Refresh);
                         }
                         if state.diagnostics_confirm_shutdown {
-                            if icon_text_button(ui, "!", "confirm shutdown", "Confirm stopping the service", t).clicked() {
+                            if icon_text_button(ui, Icon::Warning, "confirm shutdown", "Confirm stopping the service", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                                 actions.push(Action::ShutdownDaemon);
                             }
-                            if icon_text_button(ui, "x", "cancel", "Cancel and close", t).clicked() {
+                            if icon_text_button(ui, Icon::Close, "cancel", "Cancel and close", t).clicked() {
                                 state.diagnostics_confirm_shutdown = false;
                             }
-                        } else if icon_text_button(ui, "!", "stop service", "Stop the service after confirming", t).clicked() {
+                        } else if icon_text_button(ui, Icon::Warning, "stop service", "Stop the service after confirming", t).clicked() {
                             state.diagnostics_confirm_shutdown = true;
                         }
                     });

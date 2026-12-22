@@ -20,6 +20,7 @@ mod headless;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
 use egui_kittest::kittest::Queryable;
@@ -29,6 +30,7 @@ use ovvc_core::{
     EventBody, EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile,
     SignedEvent,
 };
+use ovvc_gui::startup::{Plugins, Startup};
 use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, FriendsSection, RequestTag, ScreenView, SettingsScope,
     SettingsTab, WizardStep,
@@ -2568,6 +2570,90 @@ fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
     let texts = visible_texts(&harness);
     std::fs::write(path.with_extension("txt"), texts.join("\n"))
         .expect("write the parity text dump");
+}
+
+/// Render every shipped screen at the OpenPencil frame size.
+///
+/// The kittest harness wraps the app in an 8 px outer margin, so the native
+/// size is the design size plus 16 px on each axis; the comparison crops the
+/// margin back off. These files are the app side of the per-screen diff.
+#[test]
+fn design_size_screenshots_are_written() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/design-size");
+    std::fs::create_dir_all(&dir).expect("create the design-size directory");
+    let screens: Vec<(&str, AppState, [f32; 2])> = vec![
+        ("main-chat", populated_state(), [1920.0, 1080.0]),
+        ("dm", dm_state(), [1920.0, 1080.0]),
+        (
+            "voice",
+            voice_state(true, DetailLevel::Simple),
+            [1920.0, 1080.0],
+        ),
+        ("video", voice_grid_state(false), [1920.0, 1080.0]),
+        (
+            "settings",
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+            [1920.0, 1080.0],
+        ),
+        (
+            "setup",
+            wizard_state(WizardStep::Identity),
+            [1920.0, 1080.0],
+        ),
+        ("diagnostics", diagnostics_state(), [1920.0, 1080.0]),
+        ("network-map", network_map_state(), [1180.0, 760.0]),
+    ];
+    for (name, state, size) in screens {
+        let image = render_design_size(state, size);
+        image
+            .save(dir.join(format!("{name}.png")))
+            .expect("write a design-size screenshot");
+    }
+
+    let now = Instant::now();
+    let startup = Startup::new(Plugins { allowed: 0 }, now);
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(vec2(380.0 + 16.0, 244.0 + 16.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .renderer(headless::renderer())
+        .build_ui_state(
+            move |ui, startup| {
+                let mut actions = Vec::new();
+                ovvc_gui::startup_ui::draw(ui, startup, &AppState::new(), &mut actions, now);
+            },
+            startup,
+        );
+    harness.run();
+    let image = harness.render().expect("render the startup loader");
+    crop_design_margin(&image, [380, 244])
+        .save(dir.join("startup-loader.png"))
+        .expect("write the startup loader screenshot");
+}
+
+fn render_design_size(state: AppState, size: [f32; 2]) -> image::RgbaImage {
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(vec2(size[0] + 16.0, size[1] + 16.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .renderer(headless::renderer())
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut actions);
+            },
+            state,
+        );
+    harness.run();
+    let image = harness.render().expect("render a design-size screenshot");
+    crop_design_margin(&image, [size[0] as u32, size[1] as u32])
+}
+
+fn crop_design_margin(image: &image::RgbaImage, size: [u32; 2]) -> image::RgbaImage {
+    image::imageops::crop_imm(image, 8, 8, size[0], size[1]).to_image()
 }
 
 /// The screenshot harness is for raster comparison, not accessibility
