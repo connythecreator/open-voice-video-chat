@@ -115,9 +115,7 @@ pub fn option_button_sized(
             response.hovered(),
             crate::motion::state_time(ui.ctx()),
         );
-        let (fill, foreground) = if selected {
-            (t.select_bg, t.select_fg)
-        } else if response.is_pointer_button_down_on() {
+        let (fill, foreground) = if selected || response.is_pointer_button_down_on() {
             (t.accent_dim, t.bright)
         } else {
             (

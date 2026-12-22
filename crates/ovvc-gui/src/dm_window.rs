@@ -719,11 +719,11 @@ fn draw_friend_row(
             let mut button = components::Button::new(
                 egui::RichText::new(label)
                     .size(m::TYPE_SMALL)
-                    .color(if is_selected { t.select_fg } else { t.text }),
+                    .color(if is_selected { t.bright } else { t.text }),
             )
             .frame(false);
             if is_selected {
-                button = button.fill(t.select_bg);
+                button = button.fill(t.accent_dim);
             }
             let enabled = is_selected || conversation_for(state, entry.author).is_some() || shared;
             let response = components::add_enabled(ui, enabled, button);
@@ -956,11 +956,11 @@ fn draw_conversations(
         let mut button = components::Button::new(
             egui::RichText::new(label)
                 .size(m::TYPE_LABEL)
-                .color(if is_selected { t.select_fg } else { t.text }),
+                .color(if is_selected { t.bright } else { t.text }),
         )
         .frame(false);
         if is_selected {
-            button = button.fill(t.select_bg);
+            button = button.fill(t.accent_dim);
         }
         let response = components::add_sized(ui, [ui.available_width(), 22.0], button);
         ui.ctx().accesskit_node_builder(response.id, |node| {

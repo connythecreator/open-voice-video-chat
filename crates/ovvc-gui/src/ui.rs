@@ -966,11 +966,9 @@ fn channel_row(
         0.0
     };
     let base = motion::blend(Color32::TRANSPARENT, t.hover, hover);
-    let fill = motion::blend(base, t.select_bg, amount);
+    let fill = motion::blend(base, t.accent_dim, amount);
     components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
-    let color = if selected {
-        t.select_fg
-    } else if unread > 0 {
+    let color = if selected || unread > 0 {
         t.bright
     } else if muted {
         t.faint
@@ -1144,7 +1142,20 @@ pub(crate) fn draw_member_panel(
                 && state.voice.channel == Some(channel.id)
             {
                 components::space(ui, 4.0);
-                section_header(ui, &channel.name, t);
+                let camera_on = state
+                    .identity
+                    .is_some_and(|author| state.voice.local_state(author).video);
+                components::label(
+                    ui,
+                    RichText::new(if camera_on {
+                        "video call".to_string()
+                    } else {
+                        channel.name.clone()
+                    })
+                    .size(m::TYPE_LABEL)
+                    .strong()
+                    .color(if camera_on { t.cyan } else { t.accent }),
+                );
                 let count = state
                     .voice
                     .snapshots
@@ -1156,9 +1167,6 @@ pub(crate) fn draw_member_panel(
                         .size(m::TYPE_SMALL)
                         .color(t.text),
                 );
-                let camera_on = state
-                    .identity
-                    .is_some_and(|author| state.voice.local_state(author).video);
                 if camera_on {
                     components::label(
                         ui,
@@ -2436,7 +2444,14 @@ pub(crate) fn draw_call_stage(
         painter.rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
-            Stroke::new(1.0, t.border),
+            Stroke::new(
+                1.0,
+                if member.state.speaking {
+                    t.accent
+                } else {
+                    t.border
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         let name = state.display_name(member.author);
@@ -2531,7 +2546,7 @@ pub(crate) fn draw_call_stage(
             &caption,
             FontId::monospace(m::TYPE_SMALL),
             if member.state.speaking {
-                t.bright
+                t.accent
             } else {
                 t.text
             },
@@ -5650,9 +5665,7 @@ fn settings_nav_row(
             response.hovered(),
             crate::motion::state_time(ui.ctx()),
         );
-        let (fill, foreground) = if selected {
-            (t.select_bg, t.select_fg)
-        } else if response.is_pointer_button_down_on() {
+        let (fill, foreground) = if selected || response.is_pointer_button_down_on() {
             (t.accent_dim, t.bright)
         } else {
             (
@@ -6772,7 +6785,7 @@ fn override_tri(
             motion::state_time(ui.ctx()),
         );
         let fill = if selected {
-            t.select_bg
+            t.accent_dim
         } else {
             motion::blend(Color32::TRANSPARENT, t.hover, hover)
         };
@@ -6788,13 +6801,7 @@ fn override_tri(
             Align2::CENTER_CENTER,
             glyph,
             FontId::monospace(m::TYPE_SMALL),
-            if !enabled {
-                t.muted
-            } else if selected {
-                t.select_fg
-            } else {
-                t.bright
-            },
+            if !enabled { t.muted } else { t.bright },
         );
     }
     if enabled {
@@ -10105,10 +10112,10 @@ fn setup_step_content(
                     let mut button = components::Button::new(
                         RichText::new(choice.label())
                             .size(m::TYPE_LABEL)
-                            .color(if selected { t.select_fg } else { t.text }),
+                            .color(if selected { t.bright } else { t.text }),
                     );
                     if selected {
-                        button = button.fill(t.select_bg);
+                        button = button.fill(t.accent_dim);
                     }
                     if components::add(ui, button).clicked() {
                         state.wizard_commune = choice;
@@ -10242,10 +10249,10 @@ fn setup_step_content(
                     let mut button = components::Button::new(
                         RichText::new(preset.label())
                             .size(m::TYPE_LABEL)
-                            .color(if selected { t.select_fg } else { t.text }),
+                            .color(if selected { t.bright } else { t.text }),
                     );
                     if selected {
-                        button = button.fill(t.select_bg);
+                        button = button.fill(t.accent_dim);
                     }
                     if components::add(ui, button)
                         .on_hover_text(preset.description())

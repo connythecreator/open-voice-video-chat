@@ -40,7 +40,7 @@ fn apply_hot_swaps_every_preset() {
         );
         assert_eq!(
             ctx.style_of(egui::Theme::Dark).visuals.selection.bg_fill,
-            expected(*preset).select_bg
+            expected(*preset).accent_dim
         );
     }
 }

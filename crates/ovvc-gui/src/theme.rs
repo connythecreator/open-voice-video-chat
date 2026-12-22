@@ -163,11 +163,11 @@ impl Palette {
         visuals.extreme_bg_color = self.input;
         visuals.code.bg_color = self.code_bg;
         visuals.override_text_color = Some(self.text);
-        // Draw text selection over the selection background: in the dark
-        // presets that is the accent (reverse video), while paper uses a light
-        // tint so its dark text stays readable when selected.
-        visuals.selection.bg_fill = self.select_bg;
-        visuals.selection.stroke = Stroke::new(1.0, self.bg);
+        // Draw selection as the dark selected-row fill with bright ink; the
+        // accent fill is reserved for primary actions, as the component board
+        // shows. Paper keeps its own light tint.
+        visuals.selection.bg_fill = self.accent_dim;
+        visuals.selection.stroke = Stroke::new(1.0, self.bright);
         visuals.hyperlink_color = self.cyan;
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_corner_radius = egui::CornerRadius::ZERO;
