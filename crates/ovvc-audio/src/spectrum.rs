@@ -83,7 +83,9 @@ impl SpectrumAnalyzer {
     fn build_edges(&mut self, sample_rate: u32) {
         let nyquist = sample_rate as f32 / 2.0;
         let top = MAX_HZ.min(nyquist);
-        let ratios = (BANDS + 1) as f32;
+        // `BANDS` intervals need `BANDS` steps, so the last edge is exactly
+        // `top` rather than one step short of it.
+        let ratios = BANDS as f32;
         for (index, edge) in self.edges.iter_mut().enumerate() {
             let fraction = index as f32 / ratios;
             let hz = MIN_HZ * (top / MIN_HZ).powf(fraction);
@@ -223,6 +225,22 @@ mod tests {
                 (phase.sin() * amplitude * f32::from(i16::MAX)) as i16
             })
             .collect()
+    }
+
+    #[test]
+    fn the_band_edges_span_the_speech_range() {
+        let analyzer = analyzer();
+        let hz = |bin: usize| bin as f32 * SAMPLE_RATE as f32 / analyzer.fft_size as f32;
+        assert!(
+            hz(analyzer.edges[0]) <= 100.0,
+            "the first edge must reach the low end: {}",
+            hz(analyzer.edges[0])
+        );
+        let top = hz(analyzer.edges[BANDS]);
+        assert!(
+            (top - MAX_HZ).abs() < 100.0,
+            "the last edge must reach {MAX_HZ} Hz, got {top}"
+        );
     }
 
     #[test]
