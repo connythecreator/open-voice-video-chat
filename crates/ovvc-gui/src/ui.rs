@@ -267,51 +267,57 @@ pub(crate) fn draw_share_fullscreen(
     };
 
     let mut exit = false;
-    egui::Area::new(egui::Id::unique("share-fullscreen"))
+    components::Area::new(egui::Id::unique("share-fullscreen"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(0.0, 0.0))
         .show(ctx, |ui| {
             let screen = ctx.content_rect();
-            ui.set_min_size(screen.size());
-            ui.painter()
-                .rect_filled(screen, egui::CornerRadius::ZERO, t.bg);
-            ui.scope_builder(
+            components::set_min_size(ui, screen.size());
+            components::painter(ui).rect_filled(screen, egui::CornerRadius::ZERO, t.bg);
+            components::scope_builder(
+                ui,
                 egui::UiBuilder::new()
                     .max_rect(screen.shrink(10.0))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
+                    components::row(ui, |ui| {
+                        components::label(
+                            ui,
                             RichText::new("screen share")
                                 .size(m::TYPE_HEADING)
                                 .strong()
                                 .color(t.bright),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if option_button(ui, "[x] exit", "exit fullscreen share", false, t)
-                                .clicked()
-                            {
-                                exit = true;
-                            }
-                        });
+                        components::with_layout(
+                            ui,
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if option_button(ui, "[x] exit", "exit fullscreen share", false, t)
+                                    .clicked()
+                                {
+                                    exit = true;
+                                }
+                            },
+                        );
                     });
-                    ui.add_space(8.0);
+                    components::space(ui, 8.0);
                     if let Some(texture) =
                         preview_texture(ui, state, author, ovvc_ipc::VideoSourceKind::Screen)
                     {
                         let [width, height] = texture.resolution();
                         let aspect = width as f32 / height.max(1) as f32;
                         let size = fit_within_size(ui.available_size(), aspect);
-                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                        ui.painter().image(
+                        let (rect, _) = components::allocate_exact_size(ui, size, Sense::hover());
+                        components::painter(ui).image(
                             texture.id(),
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );
                     } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
+                        components::centered_justified(ui, |ui| {
+                            components::label(
+                                ui,
                                 RichText::new("waiting for the first screen frame")
                                     .size(m::TYPE_BODY_READ)
                                     .color(t.muted),
@@ -348,7 +354,7 @@ pub(crate) fn draw_top_bar(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    egui::Panel::top("top")
+    components::Panel::top("top")
         .exact_size(m::TOP_BAR_H)
         .frame(
             egui::Frame::new()
@@ -357,19 +363,21 @@ pub(crate) fn draw_top_bar(
                 .inner_margin(egui::Margin::symmetric(m::TOP_BAR_PAD_X, m::TOP_BAR_PAD_Y)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            components::centered_row(ui, |ui| {
                 // The brand keeps its `//` separator at every connection
                 // state. It is identity, not daemon state, so it no longer
                 // appears and disappears with the socket.
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new("ovvc")
                         .size(m::TYPE_HEADING)
                         .strong()
                         .color(t.accent),
                 );
-                ui.label(RichText::new("//").size(m::TYPE_SMALL).color(t.muted));
+                components::label(ui, RichText::new("//").size(m::TYPE_SMALL).color(t.muted));
                 if state.streamer_mode {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new("[streamer]")
                             .size(m::TYPE_SMALL)
                             .strong()
@@ -377,18 +385,19 @@ pub(crate) fn draw_top_bar(
                     )
                     .on_hover_text("streamer mode hides invite addresses, codes and your id");
                 }
-                ui.add_space(6.0);
+                components::space(ui, 6.0);
 
                 // `[members]` and `[config]` have moved into the member rail:
                 // `[M]` in its header and the painted settings icon in the user card.
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                     // The design order reads `[dms] find: field` left to right.
                     // A right-to-left layout adds the rightmost widget first, so
                     // the field, then the label, then `[dms]`.
                     let search_width = ui.available_width().min(m::SEARCH_W);
-                    let response = ui.add_sized(
+                    let response = components::add_sized(
+                        ui,
                         [search_width, m::SEARCH_H],
-                        egui::TextEdit::singleline(&mut state.search_query)
+                        components::TextField::singleline(&mut state.search_query)
                             .frame(field_frame(t))
                             .hint_text("..."),
                     );
@@ -402,7 +411,10 @@ pub(crate) fn draw_top_bar(
                             query: state.search_query.trim().to_string(),
                         });
                     }
-                    ui.label(RichText::new("find:").size(m::TYPE_LABEL).color(t.muted));
+                    components::label(
+                        ui,
+                        RichText::new("find:").size(m::TYPE_LABEL).color(t.muted),
+                    );
                     if components::icon_action(
                         ui,
                         Icon::Dm,
@@ -457,7 +469,7 @@ pub(crate) fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Pa
     let Some(text) = state.notice.clone() else {
         return;
     };
-    egui::Panel::top("alerts")
+    components::Panel::top("alerts")
         .frame(
             egui::Frame::new()
                 .fill(t.bg)
@@ -465,19 +477,26 @@ pub(crate) fn draw_alerts(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Pa
                 .inner_margin(egui::Margin::symmetric(10, 3)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
+            components::row(ui, |ui| {
+                components::label(
+                    ui,
                     RichText::new("notice")
                         .size(m::TYPE_SMALL)
                         .strong()
                         .color(t.accent),
                 );
-                ui.label(RichText::new(text).size(m::TYPE_SMALL).color(t.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, Icon::Close, "dismiss", "Dismiss this notice", t).clicked() {
-                        state.notice = None;
-                    }
-                });
+                components::label(ui, RichText::new(text).size(m::TYPE_SMALL).color(t.text));
+                components::with_layout(
+                    ui,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if icon_button(ui, Icon::Close, "dismiss", "Dismiss this notice", t)
+                            .clicked()
+                        {
+                            state.notice = None;
+                        }
+                    },
+                );
             });
         });
 }
@@ -488,7 +507,7 @@ pub(crate) fn draw_guild_tabs(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    egui::Panel::top("guilds")
+    components::Panel::top("guilds")
         .frame(
             egui::Frame::new()
                 .fill(t.bg)
@@ -496,8 +515,8 @@ pub(crate) fn draw_guild_tabs(
                 .inner_margin(egui::Margin::symmetric(10, 4)),
         )
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 4.0);
                 // Direct conversations are guilds in the store but belong in
                 // the sidebar's DM section, not among the communes.
                 for (index, guild) in state
@@ -566,7 +585,7 @@ fn guild_tab(
     } else {
         t.text
     };
-    let mut button = egui::Button::new(RichText::new(label).size(m::TYPE_READ).color(color));
+    let mut button = components::Button::new(RichText::new(label).size(m::TYPE_READ).color(color));
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("guild_tab", guild.id)),
         selected,
@@ -575,7 +594,7 @@ fn guild_tab(
     if amount > 0.0 {
         button = button.fill(motion::blend(Color32::TRANSPARENT, t.accent_dim, amount));
     }
-    let response = ui.add(button);
+    let response = components::add(ui, button);
     focus_ring(ui, &response, t);
     response
 }
@@ -591,7 +610,7 @@ fn guild_unread(state: &AppState, guild_id: GuildId) -> usize {
 }
 
 pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
-    egui::Panel::bottom("status")
+    components::Panel::bottom("status")
         .exact_size(m::STATUS_H)
         .frame(
             egui::Frame::new()
@@ -600,12 +619,13 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme
                 .inner_margin(egui::Margin::symmetric(10, 2)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            components::centered_row(ui, |ui| {
                 // The status line is the single home for global online and peer
                 // state. Self identity lives in the current-user card and the
                 // daemon version and log path live in diagnostics.
                 let facts = connection_facts(state);
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(facts.net_label())
                         .size(m::TYPE_SMALL)
                         .color(if facts.online { t.green } else { t.red }),
@@ -618,11 +638,15 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme
                 }
                 if !state.connected || state.daemon_error.is_some() {
                     separator(ui, t);
-                    ui.label(RichText::new("! offline").size(m::TYPE_SMALL).color(t.red));
+                    components::label(
+                        ui,
+                        RichText::new("! offline").size(m::TYPE_SMALL).color(t.red),
+                    );
                 }
                 if facts.online {
                     separator(ui, t);
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(facts.peer_label())
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
@@ -630,19 +654,22 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme
                 }
                 separator(ui, t);
                 if let Some(dm) = state.selected_dm() {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(format!("dm:{}", state.dm_name(dm)))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else if let Some(guild) = state.selected_guild_meta() {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(format!("commune:{}", guild.name))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new("commune:-")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
@@ -650,21 +677,24 @@ pub(crate) fn draw_status_bar(ui: &mut egui::Ui, state: &mut AppState, t: &theme
                 }
                 separator(ui, t);
                 if let Some(channel) = state.selected_channel_meta() {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(format!("{}{}", channel.kind.glyph(), channel.name))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 } else {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new("channel:-")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                     if let Some(identity) = state.identity {
-                        ui.label(
+                        components::label(
+                            ui,
                             RichText::new(format!("@{}", state.display_name(identity)))
                                 .size(m::TYPE_SMALL)
                                 .color(t.muted),
@@ -740,7 +770,7 @@ pub(crate) fn draw_channel_sidebar(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    egui::Panel::left("channels")
+    components::Panel::left("channels")
         .exact_size(m::SIDEBAR_W)
         .resizable(false)
         .frame(
@@ -758,11 +788,11 @@ pub(crate) fn draw_channel_sidebar(
                 Some(conversation) => format!("-- dm @{} --", state.dm_name(conversation)),
                 None => format!("-- {} --", guild_name.to_lowercase()),
             };
-            ui.label(RichText::new(heading).size(t.small).color(t.muted));
+            components::label(ui, RichText::new(heading).size(t.small).color(t.muted));
             let direct = state.selected_dm().is_some();
             // Invite and join no longer sit under the commune name. The guild
             // tabs keep them, and a direct conversation has no membership row.
-            ui.add_space(2.0);
+            components::space(ui, 2.0);
             // Commune administration belongs with the commune, above the text
             // and voice channels. Personal settings are a separate window and
             // never appear in this nav.
@@ -771,7 +801,7 @@ pub(crate) fn draw_channel_sidebar(
                 state.settings_search.clear();
                 state.screen = ScreenView::CommuneSettings;
             }
-            ui.add_space(2.0);
+            components::space(ui, 2.0);
 
             // A channel this account may not view stays out of the sidebar,
             // even when the tree still carries its row. Its unread count is
@@ -784,12 +814,13 @@ pub(crate) fn draw_channel_sidebar(
                 .cloned()
                 .collect();
             let categories = state.categories.clone();
-            egui::ScrollArea::vertical()
+            components::Scroll::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 96.0).max(80.0))
                 .show(ui, |ui| {
                     if channels.is_empty() {
-                        ui.label(
+                        components::label(
+                            ui,
                             RichText::new("-- no channels --")
                                 .size(m::TYPE_LABEL)
                                 .color(t.muted),
@@ -813,7 +844,7 @@ pub(crate) fn draw_channel_sidebar(
                         // Half the density padding keeps the default 4px gap
                         // above a category header and opens it up when the
                         // density preference is spacious.
-                        ui.add_space(preferences::padding(ui.ctx()) * 0.5);
+                        components::space(ui, preferences::padding(ui.ctx()) * 0.5);
                         section_header(ui, &category.name, t);
                         let mut any = false;
                         for channel in channels
@@ -829,7 +860,8 @@ pub(crate) fn draw_channel_sidebar(
                             }
                         }
                         if !any {
-                            ui.label(
+                            components::label(
+                                ui,
                                 RichText::new("-- empty --")
                                     .size(m::TYPE_SMALL)
                                     .color(t.muted),
@@ -837,12 +869,12 @@ pub(crate) fn draw_channel_sidebar(
                         }
                     }
                     if state.selected_guild.is_some() && !direct {
-                        ui.add_space(4.0);
+                        components::space(ui, 4.0);
                         // Wrapped, because the two buttons do not fit on one
                         // line in a narrow sidebar and a clipped `[+ category]`
                         // hides a control that works.
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                        components::wrapped_row(ui, |ui| {
+                            components::row_gap(ui, 4.0);
                             if icon_button(ui, Icon::Add, "create channel", "Create a channel", t)
                                 .clicked()
                             {
@@ -867,8 +899,11 @@ pub(crate) fn draw_channel_sidebar(
 /// full-width row, not a bracketed pseudo-accelerator.
 fn commune_settings_row(ui: &mut egui::Ui, t: &theme::Palette) -> egui::Response {
     let row_height = m::INTERACT_H.max(preferences::row_height(ui.ctx()));
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), Sense::click());
+    let (rect, response) = components::allocate_exact_size(
+        ui,
+        egui::vec2(ui.available_width(), row_height),
+        Sense::click(),
+    );
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.set_label("commune settings");
@@ -880,14 +915,13 @@ fn commune_settings_row(ui: &mut egui::Ui, t: &theme::Palette) -> egui::Response
             motion::select_time(ui.ctx()),
         );
         let fill = motion::blend(Color32::TRANSPARENT, t.hover, hover);
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
         let icon = egui::Rect::from_center_size(
             egui::pos2(rect.left() + 12.0, rect.center().y),
             egui::vec2(14.0, 14.0),
         );
-        crate::widgets::paint_icon(ui.painter(), icon, Icon::Settings, t.muted);
-        ui.painter().text(
+        crate::widgets::paint_icon(components::painter(ui), icon, Icon::Settings, t.muted);
+        components::painter(ui).text(
             egui::pos2(rect.left() + 26.0, rect.center().y),
             Align2::LEFT_CENTER,
             "commune settings",
@@ -910,8 +944,11 @@ fn channel_row(
     let muted = state.is_muted_channel(channel.id);
     let row_height = preferences::row_height(ui.ctx());
     let padding = preferences::padding(ui.ctx());
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), Sense::click());
+    let (rect, response) = components::allocate_exact_size(
+        ui,
+        egui::vec2(ui.available_width(), row_height),
+        Sense::click(),
+    );
     let amount = ui.ctx().animate_bool_with_time(
         egui::Id::unique(("channel_selected", channel.id)),
         selected,
@@ -930,8 +967,7 @@ fn channel_row(
     };
     let base = motion::blend(Color32::TRANSPARENT, t.hover, hover);
     let fill = motion::blend(base, t.select_bg, amount);
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
     let color = if selected {
         t.select_fg
     } else if unread > 0 {
@@ -941,7 +977,7 @@ fn channel_row(
     } else {
         t.muted
     };
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = components::painter(ui).with_clip_rect(rect);
     let suffix = if muted { " [m]" } else { "" };
     painter.text(
         rect.left_center() + egui::vec2(padding, 0.0),
@@ -971,7 +1007,7 @@ fn channel_row(
         .clicked()
         {
             state.begin_channel_settings(channel.id);
-            ui.close();
+            components::close_menu(ui);
         }
     });
     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -1001,10 +1037,19 @@ fn presence_menu(
     let current = state.own_presence;
     let glyph = Presence::from(current).glyph();
     let label = format!("{glyph} {}", Presence::from(current).name());
-    ui.menu_button(
-        RichText::new(label)
-            .size(m::TYPE_SMALL)
-            .color(t.presence_color(current)),
+    // The trigger is drawn every frame and the popup id is stable, so the
+    // menu survives the pointer leaving the button on its way into the list.
+    components::menu_button(
+        ui,
+        egui::Id::unique("ovvc.presence.menu"),
+        |ui| {
+            components::button(
+                ui,
+                RichText::new(label)
+                    .size(m::TYPE_SMALL)
+                    .color(t.presence_color(current)),
+            )
+        },
         |ui| {
             for status in [
                 PresenceStatus::Online,
@@ -1013,17 +1058,16 @@ fn presence_menu(
                 PresenceStatus::Offline,
             ] {
                 let marker = if status == current { "*" } else { " " };
-                if ui
-                    .button(format!(
-                        "{marker} {glyph} {}",
-                        Presence::from(status).name()
-                    ))
-                    .clicked()
+                if components::button(
+                    ui,
+                    format!("{marker} {glyph} {}", Presence::from(status).name()),
+                )
+                .clicked()
                 {
                     if let Some(guild_id) = state.selected_guild {
                         actions.push(Action::SetPresence { guild_id, status });
                     }
-                    ui.close();
+                    components::close_menu(ui);
                 }
             }
         },
@@ -1053,7 +1097,7 @@ pub(crate) fn draw_member_panel(
     } else {
         m::MEMBER_COLLAPSED_W
     };
-    egui::Panel::right("members")
+    components::Panel::right("members")
         .exact_size(width)
         .resizable(false)
         .frame(
@@ -1067,7 +1111,7 @@ pub(crate) fn draw_member_panel(
                 // The collapsed rail keeps a real, framed control and a count
                 // on one line. The old `[M]` label followed by a vertical `m`
                 // rendered as a smeared stack at this width.
-                ui.vertical_centered(|ui| {
+                components::centered_column(ui, |ui| {
                     let response = components::icon_action(
                         ui,
                         Icon::Members,
@@ -1083,7 +1127,8 @@ pub(crate) fn draw_member_panel(
                     if response.clicked() {
                         state.show_members = true;
                     }
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(state.members.len().to_string())
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
@@ -1093,13 +1138,13 @@ pub(crate) fn draw_member_panel(
             }
 
             current_user_card(ui, state, actions, t);
-            ui.add_space(8.0);
+            components::space(ui, 8.0);
 
             // The members header owns the roster count and the `[M]` toggle.
             // The old channel-header `// N online` count is gone, so this is
             // the only participant count on the screen.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            components::row(ui, |ui| {
+                components::row_gap(ui, 4.0);
                 if components::icon_action(
                     ui,
                     Icon::Members,
@@ -1121,13 +1166,14 @@ pub(crate) fn draw_member_panel(
             });
 
             let row_height = preferences::row_height(ui.ctx());
-            egui::ScrollArea::vertical()
+            components::Scroll::vertical()
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - 66.0).max(60.0))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
+                    components::column_gap(ui, preferences::row_gap(ui.ctx()));
                     if state.members.is_empty() {
-                        ui.label(
+                        components::label(
+                            ui,
                             RichText::new("-- no members --")
                                 .size(m::TYPE_SMALL)
                                 .color(t.muted),
@@ -1154,30 +1200,31 @@ pub(crate) fn draw_member_panel(
                         } else {
                             member.display_name.clone()
                         };
-                        let response = ui
-                            .horizontal(|ui| {
-                                ui.set_min_height(row_height);
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(
-                                    RichText::new(Presence::from(status).glyph())
-                                        .size(m::TYPE_LABEL)
-                                        .color(t.presence_color(status)),
-                                );
-                                let name = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(name).size(m::TYPE_LABEL).color(role_tint),
-                                    )
-                                    .frame(false),
-                                );
-                                // Up to two role chips keep the row one line;
-                                // the profile shows every chip and the assign
-                                // controls.
-                                for role in held.iter().take(2) {
-                                    role_swatch(ui, role.colour, 6.0, t);
-                                }
-                                name
-                            })
-                            .inner;
+                        let response = components::row(ui, |ui| {
+                            components::set_min_height(ui, row_height);
+                            components::row_gap(ui, 4.0);
+                            components::label(
+                                ui,
+                                RichText::new(Presence::from(status).glyph())
+                                    .size(m::TYPE_LABEL)
+                                    .color(t.presence_color(status)),
+                            );
+                            let name = components::add(
+                                ui,
+                                components::Button::new(
+                                    RichText::new(name).size(m::TYPE_LABEL).color(role_tint),
+                                )
+                                .frame(false),
+                            );
+                            // Up to two role chips keep the row one line;
+                            // the profile shows every chip and the assign
+                            // controls.
+                            for role in held.iter().take(2) {
+                                role_swatch(ui, role.colour, 6.0, t);
+                            }
+                            name
+                        })
+                        .inner;
                         let roles_note = if held.is_empty() {
                             "open profile".to_string()
                         } else {
@@ -1216,12 +1263,13 @@ pub(crate) fn draw_member_panel(
                             response.context_menu(|ui| {
                                 let current =
                                     *state.voice.user_volumes.get(&member.author).unwrap_or(&100);
-                                ui.label(
+                                components::label(
+                                    ui,
                                     RichText::new(format!("{} volume", member.display_name))
                                         .size(m::TYPE_SMALL)
                                         .color(t.muted),
                                 );
-                                ui.horizontal(|ui| {
+                                components::row(ui, |ui| {
                                     if option_button(
                                         ui,
                                         "[ - ]",
@@ -1236,9 +1284,10 @@ pub(crate) fn draw_member_panel(
                                             author: member.author,
                                             volume_percent: current.saturating_sub(10),
                                         });
-                                        ui.close();
+                                        components::close_menu(ui);
                                     }
-                                    ui.label(
+                                    components::label(
+                                        ui,
                                         RichText::new(format!("{current}%"))
                                             .size(m::TYPE_SMALL)
                                             .color(t.text),
@@ -1257,7 +1306,7 @@ pub(crate) fn draw_member_panel(
                                             author: member.author,
                                             volume_percent: (current + 10).min(200),
                                         });
-                                        ui.close();
+                                        components::close_menu(ui);
                                     }
                                 });
                             });
@@ -1285,10 +1334,9 @@ fn current_user_card(
     t: &theme::Palette,
 ) {
     let width = ui.available_width().min(m::MEMBER_CARD_W);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 50.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
-    ui.painter().rect_stroke(
+    let (rect, _) = components::allocate_exact_size(ui, egui::vec2(width, 50.0), Sense::hover());
+    components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, t.panel);
+    components::painter(ui).rect_stroke(
         rect,
         egui::CornerRadius::ZERO,
         Stroke::new(1.0, t.border),
@@ -1306,7 +1354,7 @@ fn current_user_card(
         rect.left_top() + egui::vec2(6.0, 5.0),
         egui::vec2(40.0, 40.0),
     );
-    let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
+    let mut avatar_ui = components::new_child(ui, egui::UiBuilder::new().max_rect(avatar_rect));
     avatar_tile(
         &mut avatar_ui,
         author,
@@ -1320,21 +1368,26 @@ fn current_user_card(
         egui::pos2(rect.left() + 54.0, rect.top() + 5.0),
         egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0),
     );
-    let mut text_ui = ui.new_child(
+    let mut text_ui = components::new_child(
+        ui,
         egui::UiBuilder::new()
             .max_rect(text_rect)
             .layout(egui::Layout::top_down(Align::Min)),
     );
-    text_ui.spacing_mut().item_spacing.y = 1.0;
+    components::column_gap(&mut text_ui, 1.0);
     let name = state
         .identity
         .map(|author| state.display_name(author))
         .unwrap_or_else(|| "offline".to_string());
-    text_ui.label(RichText::new(name).size(m::TYPE_LABEL).color(t.bright));
+    components::label(
+        &mut text_ui,
+        RichText::new(name).size(m::TYPE_LABEL).color(t.bright),
+    );
     if state.connect_requested.is_some() {
-        text_ui.horizontal(|ui| {
+        components::row(&mut text_ui, |ui| {
             crate::loading::spinner(ui);
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("connecting")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
@@ -1343,7 +1396,8 @@ fn current_user_card(
     } else if state.connected {
         presence_menu(&mut text_ui, state, actions, t);
     } else {
-        text_ui.label(
+        components::label(
+            &mut text_ui,
             RichText::new(format!(
                 "{} {}  ! offline",
                 Presence::from(PresenceStatus::Offline).glyph(),
@@ -1358,7 +1412,8 @@ fn current_user_card(
         egui::pos2(rect.right() - 30.0, rect.top() + 5.0),
         egui::vec2(24.0, 24.0),
     );
-    let mut settings_ui = ui.new_child(
+    let mut settings_ui = components::new_child(
+        ui,
         egui::UiBuilder::new()
             .max_rect(settings_rect)
             .layout(egui::Layout::left_to_right(Align::Center)),
@@ -1385,7 +1440,7 @@ fn current_user_card(
 /// window is connected and how many peers are present; trust, key and
 /// transport detail stay in the log.
 fn connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
-    ui.add_space(6.0);
+    components::space(ui, 6.0);
     section_header(ui, "connection", t);
     let facts = connection_facts(state);
     let status = if state.connect_requested.is_some() {
@@ -1393,13 +1448,15 @@ fn connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
     } else {
         facts.status_word()
     };
-    ui.label(
+    components::label(
+        ui,
         RichText::new(status)
             .size(m::TYPE_MICRO)
             .color(if facts.online { t.green } else { t.muted }),
     );
     if facts.online {
-        ui.label(
+        components::label(
+            ui,
             RichText::new(facts.peer_label())
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -1409,19 +1466,26 @@ fn connection_block(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
 
 /// Draw a section label and a hairline rule that fills the rest of the row.
 fn section_header(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(
+    components::row(ui, |ui| {
+        components::row_gap(ui, 5.0);
+        components::label(
+            ui,
             RichText::new(title.to_lowercase())
                 .size(m::TYPE_MICRO)
                 .strong()
                 .color(t.accent),
         );
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        let (rect, _) = components::allocate_exact_size(
+            ui,
+            egui::vec2(ui.available_width(), 1.0),
+            Sense::hover(),
+        );
         if rect.width() > 2.0 {
-            ui.painter()
-                .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
+            components::painter(ui).hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(1.0, t.border),
+            );
         }
     });
 }
@@ -1434,7 +1498,7 @@ pub(crate) fn draw_central(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    egui::CentralPanel::default()
+    components::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(t.chat)
@@ -1488,21 +1552,24 @@ pub(crate) fn draw_central(
                 if !state.search_hits.is_empty() {
                     draw_search_results(ui, state, actions, t);
                 } else if state.searching {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
+                    components::centered_column(ui, |ui| {
+                        components::label(
+                            ui,
                             RichText::new("-- searching --")
                                 .size(t.small)
                                 .color(t.muted),
                         );
                     });
                 } else {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
+                    components::centered_column(ui, |ui| {
+                        components::label(
+                            ui,
                             RichText::new("-- no matches --")
                                 .size(t.body)
                                 .color(t.muted),
                         );
-                        ui.label(
+                        components::label(
+                            ui,
                             RichText::new("change the find text, or clear it to read the channel")
                                 .size(t.small)
                                 .color(t.muted),
@@ -1515,19 +1582,20 @@ pub(crate) fn draw_central(
             let mut anchor_rect = None;
             let mut jump_rect = None;
             let jump = state.jump_to;
-            egui::ScrollArea::vertical()
+            components::Scroll::vertical()
                 .id_salt("transcript")
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Message rows and day rules inherit the density gap so the
                     // transcript breathes with the rest of the list rows.
-                    ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
+                    components::column_gap(ui, preferences::row_gap(ui.ctx()));
                     if state.history_loading {
-                        ui.vertical_centered(|ui| {
-                            ui.horizontal(|ui| {
+                        components::centered_column(ui, |ui| {
+                            components::row(ui, |ui| {
                                 crate::loading::spinner(ui);
-                                ui.label(
+                                components::label(
+                                    ui,
                                     RichText::new("-- loading older messages --")
                                         .size(t.small)
                                         .color(t.muted),
@@ -1535,9 +1603,10 @@ pub(crate) fn draw_central(
                             });
                         });
                     } else if state.history_more {
-                        ui.vertical_centered(|ui| {
-                            let older = ui.add(
-                                egui::Button::new(
+                        components::centered_column(ui, |ui| {
+                            let older = components::add(
+                                ui,
+                                components::Button::new(
                                     RichText::new("[<] load older").size(t.small).color(t.muted),
                                 )
                                 .frame(false),
@@ -1555,14 +1624,16 @@ pub(crate) fn draw_central(
                     }
                     if state.history_filtered && state.messages.is_empty() && !state.history_loading
                     {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
+                        components::space(ui, 24.0);
+                        components::centered_column(ui, |ui| {
+                            components::label(
+                                ui,
                                 RichText::new("-- no visible messages on this page --")
                                     .size(t.body)
                                     .color(t.muted),
                             );
-                            ui.label(
+                            components::label(
+                                ui,
                                 RichText::new(
                                     "there is more history here than this account can see",
                                 )
@@ -1572,8 +1643,9 @@ pub(crate) fn draw_central(
                         });
                     }
                     if state.history_filtered && !state.messages.is_empty() {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
+                        components::centered_column(ui, |ui| {
+                            components::label(
+                                ui,
                                 RichText::new("-- older history is not visible to this account --")
                                     .size(t.small)
                                     .color(t.muted),
@@ -1581,14 +1653,16 @@ pub(crate) fn draw_central(
                         });
                     }
                     if state.messages.is_empty() && !state.history_filtered {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
+                        components::space(ui, 24.0);
+                        components::centered_column(ui, |ui| {
+                            components::label(
+                                ui,
                                 RichText::new("-- no messages --")
                                     .size(t.body)
                                     .color(t.muted),
                             );
-                            ui.label(
+                            components::label(
+                                ui,
                                 RichText::new("say something to start the channel")
                                     .size(t.small)
                                     .color(t.muted),
@@ -1633,13 +1707,13 @@ pub(crate) fn draw_central(
                     if let Some(rect) = anchor_rect {
                         // Keep the reader on the message they were looking at
                         // when an older page pushed everything down.
-                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                        components::scroll_to_rect(ui, rect, Some(Align::TOP));
                     }
                     if let Some(rect) = jump_rect {
                         // A search hit opens its channel and lands on the
                         // message, instead of leaving the reader at the bottom
                         // of a transcript that may be hundreds of messages on.
-                        ui.scroll_to_rect(rect, Some(Align::Center));
+                        components::scroll_to_rect(ui, rect, Some(Align::Center));
                     }
                 });
             if anchor_rect.is_some() {
@@ -1678,27 +1752,33 @@ fn draw_channel_denied(
     retrying: bool,
     t: &theme::Palette,
 ) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.label(
+    components::space(ui, 24.0);
+    components::centered_column(ui, |ui| {
+        components::label(
+            ui,
             RichText::new("-- channel not visible --")
                 .size(t.body)
                 .color(t.muted),
         );
-        ui.label(
+        components::label(
+            ui,
             RichText::new("this channel is not visible to this account")
                 .size(t.small)
                 .color(t.muted),
         );
-        ui.add_space(6.0);
-        ui.add(egui::Label::new(RichText::new(refusal).size(t.small).color(t.muted)).wrap());
-        ui.add_space(4.0);
-        ui.label(
+        components::space(ui, 6.0);
+        components::add(
+            ui,
+            components::Label::new(RichText::new(refusal).size(t.small).color(t.muted)).wrap(),
+        );
+        components::space(ui, 4.0);
+        components::label(
+            ui,
             RichText::new("ask a role holder for view channel in this channel")
                 .size(t.small)
                 .color(t.muted),
         );
-        ui.add_space(8.0);
+        components::space(ui, 8.0);
         if icon_button(ui, Icon::Retry, "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
@@ -1706,7 +1786,8 @@ fn draw_channel_denied(
             });
         }
         if retrying {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("-- reloading this channel --")
                     .size(t.small)
                     .color(t.muted),
@@ -1725,16 +1806,20 @@ fn draw_channel_history_failed(
     retrying: bool,
     t: &theme::Palette,
 ) {
-    ui.add_space(24.0);
-    ui.vertical_centered(|ui| {
-        ui.label(
+    components::space(ui, 24.0);
+    components::centered_column(ui, |ui| {
+        components::label(
+            ui,
             RichText::new("-- could not load this channel --")
                 .size(t.body)
                 .color(t.muted),
         );
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(error).size(t.small).color(t.muted)).wrap());
-        ui.add_space(8.0);
+        components::space(ui, 4.0);
+        components::add(
+            ui,
+            components::Label::new(RichText::new(error).size(t.small).color(t.muted)).wrap(),
+        );
+        components::space(ui, 8.0);
         if icon_button(ui, Icon::Retry, "retry", "Reload this channel", t).clicked() {
             actions.push(Action::RetryChannelAccess {
                 guild_id,
@@ -1742,7 +1827,8 @@ fn draw_channel_history_failed(
             });
         }
         if retrying {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("-- reloading this channel --")
                     .size(t.small)
                     .color(t.muted),
@@ -1757,23 +1843,31 @@ fn onboarding(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.add_space(40.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new("ovvc").size(m::TYPE_DISPLAY_LARGE).strong().color(t.accent));
-        ui.label(
+    components::space(ui, 40.0);
+    components::centered_column(ui, |ui| {
+        components::label(
+            ui,
+            RichText::new("ovvc")
+                .size(m::TYPE_DISPLAY_LARGE)
+                .strong()
+                .color(t.accent),
+        );
+        components::label(
+            ui,
             RichText::new("a terminal for peers")
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
         );
-        ui.add_space(16.0);
+        components::space(ui, 16.0);
         if !state.connected {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("starting the local service...")
                     .size(m::TYPE_BODY_READ)
                     .color(t.bright),
             );
-            ui.add_space(4.0);
-            ui.label(
+            components::space(ui, 4.0);
+            components::label(ui,
                 RichText::new(
                     "ovvc starts it for you. if this message stays, close the window and open ovvc again.",
                 )
@@ -1781,54 +1875,84 @@ fn onboarding(
                 .color(t.muted),
             );
             if let Some(error) = &state.daemon_error {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(error).color(t.red).size(m::TYPE_SMALL)).wrap());
+                components::space(ui, 4.0);
+                components::add(
+                    ui,
+                    components::Label::new(RichText::new(error).color(t.red).size(m::TYPE_SMALL))
+                        .wrap(),
+                );
             }
-            ui.add_space(10.0);
+            components::space(ui, 10.0);
             if icon_button(ui, Icon::Retry, "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else if state.guilds.is_empty() {
-            ui.label(RichText::new("welcome to ovvc").size(m::TYPE_BODY_READ).color(t.bright));
-            ui.add_space(4.0);
-            ui.label(
+            components::label(
+                ui,
+                RichText::new("welcome to ovvc")
+                    .size(m::TYPE_BODY_READ)
+                    .color(t.bright),
+            );
+            components::space(ui, 4.0);
+            components::label(ui,
                 RichText::new(
                     "your identity is already on this machine. start a commune of your own, or join a friend who sent you an invite.",
                 )
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
             );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if icon_button(ui, Icon::Add, "start a commune", "Create your own commune", t).clicked() {
+            components::space(ui, 10.0);
+            components::row(ui, |ui| {
+                if icon_button(
+                    ui,
+                    Icon::Add,
+                    "start a commune",
+                    "Create your own commune",
+                    t,
+                )
+                .clicked()
+                {
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if icon_button(ui, Icon::Join, "join a friend", "Join with an invite code", t).clicked() {
+                if icon_button(
+                    ui,
+                    Icon::Join,
+                    "join a friend",
+                    "Join with an invite code",
+                    t,
+                )
+                .clicked()
+                {
                     state.join_code.clear();
                     state.dialog = Dialog::Join;
                 }
             });
         } else if state.selected_dm().is_some() {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("direct message has no channel yet")
                     .size(m::TYPE_BODY_READ)
                     .color(t.yellow),
             );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "it may still be starting; retry, or pick another commune",
-                )
-                .size(m::TYPE_LABEL)
-                .color(t.muted),
+            components::space(ui, 4.0);
+            components::label(
+                ui,
+                RichText::new("it may still be starting; retry, or pick another commune")
+                    .size(m::TYPE_LABEL)
+                    .color(t.muted),
             );
-            ui.add_space(10.0);
+            components::space(ui, 10.0);
             if icon_button(ui, Icon::Retry, "retry", "Retry", t).clicked() {
                 actions.push(Action::Refresh);
             }
         } else {
-            ui.label(RichText::new("pick a commune").size(m::TYPE_BODY_READ).color(t.bright));
+            components::label(
+                ui,
+                RichText::new("pick a commune")
+                    .size(m::TYPE_BODY_READ)
+                    .color(t.bright),
+            );
         }
     });
 }
@@ -1852,9 +1976,9 @@ fn draw_voice_panel(
     let push_to_talk = state.voice.push_to_talk;
     let can_join = guild_id.is_some();
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+    components::space(ui, 4.0);
+    components::row(ui, |ui| {
+        components::row_gap(ui, 8.0);
         if joined_here {
             if tooltip(
                 bordered_button(ui, "[x] leave call", t, Tone::Primary),
@@ -1935,7 +2059,8 @@ fn draw_voice_panel(
     }
 
     if !joined_here {
-        ui.label(
+        components::label(
+            ui,
             RichText::new(
                 "not in this call; the flags above are remembered and published when you join",
             )
@@ -1943,7 +2068,8 @@ fn draw_voice_panel(
             .color(t.muted),
         );
     } else if push_to_talk {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("push-to-talk is on: hold F8 to transmit")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -1951,7 +2077,8 @@ fn draw_voice_panel(
     }
 
     let Some(snapshot) = snapshot else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("-- no call in progress --")
                 .size(t.small)
                 .color(t.muted),
@@ -1964,14 +2091,18 @@ fn draw_voice_panel(
         // in the log; it is not repeated here at any level.
         if let Some(audio) = &audio {
             let (status, healthy) = audio_status(audio);
-            ui.label(RichText::new(status).size(m::TYPE_MICRO).color(if healthy {
-                t.green
-            } else {
-                t.red
-            }));
+            components::label(
+                ui,
+                RichText::new(status).size(m::TYPE_MICRO).color(if healthy {
+                    t.green
+                } else {
+                    t.red
+                }),
+            );
         }
         if audio.is_none() && state.voice.error.is_some() {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("audio is not reaching you")
                     .size(m::TYPE_MICRO)
                     .color(t.red),
@@ -1987,7 +2118,7 @@ fn draw_voice_panel(
     }
 
     // Not joined: the roster is the only home for the call's members.
-    ui.add_space(4.0);
+    components::space(ui, 4.0);
     section_header(ui, "members", t);
     for member in &snapshot.members {
         let note = voice_markers(member.state);
@@ -1997,15 +2128,18 @@ fn draw_voice_panel(
             t.text
         };
         let name = state.display_name(member.author);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{note:<20}")).size(t.small).color(
-                if member.state.speaking {
-                    t.bright
-                } else {
-                    t.faint
-                },
-            ));
-            ui.label(RichText::new(name).size(t.body).color(color));
+        components::row(ui, |ui| {
+            components::label(
+                ui,
+                RichText::new(format!("{note:<20}")).size(t.small).color(
+                    if member.state.speaking {
+                        t.bright
+                    } else {
+                        t.faint
+                    },
+                ),
+            );
+            components::label(ui, RichText::new(name).size(t.body).color(color));
         });
     }
 }
@@ -2025,7 +2159,7 @@ fn draw_call_listing(
     t: &theme::Palette,
 ) {
     section_header(ui, "in this call", t);
-    egui::ScrollArea::vertical()
+    components::Scroll::vertical()
         .id_salt("call-listing")
         .max_height(70.0)
         .auto_shrink([false, true])
@@ -2040,7 +2174,8 @@ fn draw_call_listing(
                 if state.identity == Some(member.author) {
                     line.push_str(" [you]");
                 }
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(line)
                         .size(m::TYPE_SMALL)
                         .color(if member.state.speaking {
@@ -2068,8 +2203,9 @@ fn voice_flag_button(
         _ => ("?", "Toggle this call flag"),
     };
     let text = format!("[{icon}] {label}: {}", if on { "on" } else { "off" });
-    let response = ui.add(
-        egui::Button::new(RichText::new(text).size(m::TYPE_SMALL).color(if on {
+    let response = components::add(
+        ui,
+        components::Button::new(RichText::new(text).size(m::TYPE_SMALL).color(if on {
             t.bright
         } else {
             t.muted
@@ -2176,8 +2312,9 @@ pub(crate) fn draw_call_stage(
             .unwrap_or_else(|| {
                 video_aspect(state, sharer.author, ovvc_ipc::VideoSourceKind::Screen)
             });
-        let (stage, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-        let painter = ui.painter().clone();
+        let (stage, _) =
+            components::allocate_exact_size(ui, egui::vec2(width, height), Sense::hover());
+        let painter = components::painter(ui).clone();
         // The bars belong to the call surface; the image keeps its own shape.
         painter.rect_filled(stage, egui::CornerRadius::ZERO, t.bg);
         let rect = egui::Rect::from_center_size(
@@ -2215,7 +2352,12 @@ pub(crate) fn draw_call_stage(
             FontId::monospace(m::TYPE_SMALL),
             t.cyan,
         );
-        let response = ui.interact(stage, ui.scope_id().with("share-stage"), Sense::hover());
+        let response = components::interact(
+            ui,
+            stage,
+            components::scope_id(ui).with("share-stage"),
+            Sense::hover(),
+        );
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, &caption));
         return;
     }
@@ -2233,8 +2375,8 @@ pub(crate) fn draw_call_stage(
     let gap = 6.0;
     let tile_w = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(80.0);
     let tile_h = ((height - gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(70.0);
-    let (grid, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
-    let painter = ui.painter().clone();
+    let (grid, _) = components::allocate_exact_size(ui, egui::vec2(width, height), Sense::hover());
+    let painter = components::painter(ui).clone();
     for (index, member) in members.iter().enumerate() {
         let col = index % cols;
         let row = index / cols;
@@ -2333,9 +2475,10 @@ pub(crate) fn draw_call_stage(
                 t.text
             },
         );
-        let response = ui.interact(
+        let response = components::interact(
+            ui,
             rect,
-            ui.scope_id().with(("voice-tile", index)),
+            components::scope_id(ui).with(("voice-tile", index)),
             Sense::hover(),
         );
         let label = caption.clone();
@@ -2481,11 +2624,12 @@ fn draw_channel_header(
     let direct = state
         .selected_dm()
         .map(|conversation| state.dm_name(conversation));
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         if let Some(name) = &direct {
             // A DM is a two-person guild, not a commune with a channel tree;
             // name the peer instead of framing it as a normal commune.
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(format!("dm:{name}"))
                     .size(m::TYPE_BODY_READ)
                     .strong()
@@ -2493,7 +2637,8 @@ fn draw_channel_header(
             );
         }
         if let Some(channel) = channel {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(format!("{} {}", channel.kind.glyph(), channel.name))
                     .size(if direct.is_some() {
                         t.small
@@ -2506,12 +2651,13 @@ fn draw_channel_header(
         }
         // The member list owns the participant count. Repeating an online
         // count here made the same datum live in two homes.
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
             if !state.unread.is_empty()
                 && let Some(channel_id) = state.selected_channel
                 && state.unread_for(channel_id) > 0
             {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(format!("[{} unread]", state.unread_for(channel_id)))
                         .size(m::TYPE_SMALL)
                         .color(t.yellow),
@@ -2549,15 +2695,16 @@ fn draw_thread_header(
         .channel_view(thread.parent_channel)
         .map(|channel| channel.name.clone())
         .unwrap_or_else(|| short_id(&thread.parent_channel.to_string()));
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(
+    components::column(ui, |ui| {
+        components::row(ui, |ui| {
+            components::label(
+                ui,
                 RichText::new(format!("> {}", thread.channel.name))
                     .size(m::TYPE_BODY_READ)
                     .strong()
                     .color(t.bright),
             );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                 let close = icon_button(
                     ui,
                     Icon::Close,
@@ -2577,9 +2724,10 @@ fn draw_thread_header(
             .open_thread_context
             .as_ref()
             .filter(|context| context.thread == thread.channel.id);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
+            components::label(
+                ui,
                 RichText::new(format!("in #{parent}"))
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -2600,7 +2748,7 @@ fn draw_thread_header(
                 },
                 None => format!("· message {}", short_id(&thread.parent_message.to_string())),
             };
-            ui.label(RichText::new(origin).size(m::TYPE_SMALL).color(t.muted));
+            components::label(ui, RichText::new(origin).size(m::TYPE_SMALL).color(t.muted));
         });
     });
 }
@@ -2611,19 +2759,20 @@ fn draw_search_results(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.add_space(4.0);
+    components::space(ui, 4.0);
     section_header(ui, &format!("{} results", state.search_hits.len()), t);
     if state.search_more {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new("older messages were not searched")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
         );
     }
-    egui::ScrollArea::vertical()
+    components::Scroll::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = preferences::row_gap(ui.ctx());
+            components::column_gap(ui, preferences::row_gap(ui.ctx()));
             for hit in &state.search_hits {
                 search_hit_row(ui, state, hit, actions, t);
             }
@@ -2667,16 +2816,16 @@ fn search_hit_row(
     let preview = preview.replace('\n', " ");
     let row_height = preferences::row_height(ui.ctx());
     let text = format!("{channel} <{name}>\n  {preview}");
-    let response = ui
-        .horizontal(|ui| {
-            ui.set_min_height(row_height);
-            ui.add(
-                egui::Button::new(RichText::new(&text).size(m::TYPE_LABEL).color(t.text))
-                    .frame(false)
-                    .wrap(),
-            )
-        })
-        .inner;
+    let response = components::row(ui, |ui| {
+        components::set_min_height(ui, row_height);
+        components::add(
+            ui,
+            components::Button::new(RichText::new(&text).size(m::TYPE_LABEL).color(t.text))
+                .frame(false)
+                .wrap(),
+        )
+    })
+    .inner;
     focus_ring(ui, &response, t);
     if response.clicked()
         && let Ok(event_id) = hit.event.id()
@@ -2687,7 +2836,7 @@ fn search_hit_row(
             event_id,
         });
     }
-    ui.separator();
+    components::separator(ui);
 }
 
 pub(crate) fn message_row(
@@ -2730,201 +2879,215 @@ pub(crate) fn message_row(
     } else {
         egui::Rect::from_min_size(egui::pos2(row_left, row_top), egui::Vec2::ZERO)
     };
-    let row_response = ui.interact(
+    let row_response = components::interact(
+        ui,
         interaction_rect,
         message_row_focus_id(message.event_id),
         Sense::click(),
     );
 
-    let response = ui
-        .scope(|ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                ui.add_space(2.0);
-                avatar_tile(
-                    ui,
-                    message.author,
-                    color,
-                    presence,
-                    state.avatar_image(message.author),
-                    t,
-                );
-                let width = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 0.0),
-                    egui::Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(width);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(
-                                RichText::new(name)
-                                    .size(m::TYPE_BODY_READ)
-                                    .extra_letter_spacing(0.3)
-                                    .color(color),
-                            )
-                            .on_hover_text(format!("identity {}", message.author));
-                            if message.edited {
-                                ui.label(RichText::new("[edited]").size(t.small).color(t.muted));
-                            }
-                            if mentions_me {
-                                ui.label(RichText::new("[mention]").size(t.small).color(t.yellow));
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
+    let response = components::scope(ui, |ui| {
+        components::top_row(ui, |ui| {
+            components::gap(ui, egui::vec2(6.0, 2.0));
+            components::space(ui, 2.0);
+            avatar_tile(
+                ui,
+                message.author,
+                color,
+                presence,
+                state.avatar_image(message.author),
+                t,
+            );
+            let width = ui.available_width();
+            components::allocate_ui_with_layout(
+                ui,
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(Align::Min),
+                |ui| {
+                    components::set_width(ui, width);
+                    components::row(ui, |ui| {
+                        components::row_gap(ui, 5.0);
+                        components::label(
+                            ui,
+                            RichText::new(name)
+                                .size(m::TYPE_BODY_READ)
+                                .extra_letter_spacing(0.3)
+                                .color(color),
+                        )
+                        .on_hover_text(format!("identity {}", message.author));
+                        if message.edited {
+                            components::label(
+                                ui,
+                                RichText::new("[edited]").size(t.small).color(t.muted),
+                            );
+                        }
+                        if mentions_me {
+                            components::label(
+                                ui,
+                                RichText::new("[mention]").size(t.small).color(t.yellow),
+                            );
+                        }
+                        components::with_layout(
+                            ui,
+                            egui::Layout::right_to_left(Align::Center),
+                            |ui| {
+                                components::label(
+                                    ui,
                                     RichText::new(format_time(message.timestamp))
                                         .size(m::TYPE_MICRO)
                                         .color(t.muted),
                                 );
-                            });
-                        });
-                        if let Some(reply) = &message.reply_to {
-                            let preview = reply
-                                .body
-                                .as_deref()
-                                .map(|body| elide(&markdown::plain(body), 90))
-                                .unwrap_or_else(|| "deleted message".to_string());
-                            ui.label(
-                                RichText::new(format!(
-                                    "| re <{}>: {preview}",
-                                    state.display_name(reply.author)
-                                ))
-                                .size(t.small)
-                                .color(t.muted),
-                            );
-                        }
-                        if message.deleted {
-                            ui.label(
-                                RichText::new("[message deleted]")
-                                    .size(t.body)
-                                    .italics()
-                                    .color(t.muted),
-                            );
-                        } else {
-                            render_body(ui, &message.body, t);
-                        }
-                        if !state.dm.open || channel_id != state.dm.channel {
-                            thread_marker(ui, state, guild_id, message, actions, t);
-                        }
-                        // The band's space is always in the layout, visible or
-                        // not, so hover or focus can never change the row
-                        // height or move the message body.
-                        message_control_band(
-                            ui,
-                            state,
-                            guild_id,
-                            channel_id,
-                            message,
-                            actions,
-                            t,
-                            previous_row,
-                            row_top,
-                            row_left,
+                            },
                         );
-                        if !message.attachments.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                                for attachment in &message.attachments {
-                                    let is_image = attachment.mime.starts_with("image/")
-                                        || ["png", "jpg", "jpeg", "webp"].iter().any(|ext| {
-                                            attachment
-                                                .name
-                                                .to_ascii_lowercase()
-                                                .ends_with(&format!(".{ext}"))
-                                        });
-                                    if is_image {
-                                        if let Some(texture) =
-                                            state.attachment_previews.get(&attachment.hash)
-                                        {
-                                            let response = ui.add(
-                                                egui::Image::new(texture)
-                                                    .fit_to_exact_size(egui::vec2(220.0, 140.0))
-                                                    .sense(Sense::click()),
-                                            );
-                                            if response.on_hover_text("open this image").clicked() {
-                                                actions.push(Action::OpenAttachment {
-                                                    guild_id,
-                                                    attachment: attachment.clone(),
-                                                });
-                                            }
-                                            continue;
-                                        }
-                                        if !state
-                                            .attachment_preview_fetching
-                                            .contains(&attachment.hash)
-                                            && !state
-                                                .attachment_preview_invalid
-                                                .contains(&attachment.hash)
-                                        {
-                                            actions.push(Action::LoadAttachmentPreview {
+                    });
+                    if let Some(reply) = &message.reply_to {
+                        let preview = reply
+                            .body
+                            .as_deref()
+                            .map(|body| elide(&markdown::plain(body), 90))
+                            .unwrap_or_else(|| "deleted message".to_string());
+                        components::label(
+                            ui,
+                            RichText::new(format!(
+                                "| re <{}>: {preview}",
+                                state.display_name(reply.author)
+                            ))
+                            .size(t.small)
+                            .color(t.muted),
+                        );
+                    }
+                    if message.deleted {
+                        components::label(
+                            ui,
+                            RichText::new("[message deleted]")
+                                .size(t.body)
+                                .italics()
+                                .color(t.muted),
+                        );
+                    } else {
+                        render_body(ui, &message.body, t);
+                    }
+                    if !state.dm.open || channel_id != state.dm.channel {
+                        thread_marker(ui, state, guild_id, message, actions, t);
+                    }
+                    // The band's space is always in the layout, visible or
+                    // not, so hover or focus can never change the row
+                    // height or move the message body.
+                    message_control_band(
+                        ui,
+                        state,
+                        guild_id,
+                        channel_id,
+                        message,
+                        actions,
+                        t,
+                        previous_row,
+                        row_top,
+                        row_left,
+                    );
+                    if !message.attachments.is_empty() {
+                        components::wrapped_row(ui, |ui| {
+                            components::gap(ui, egui::vec2(4.0, 3.0));
+                            for attachment in &message.attachments {
+                                let is_image = attachment.mime.starts_with("image/")
+                                    || ["png", "jpg", "jpeg", "webp"].iter().any(|ext| {
+                                        attachment
+                                            .name
+                                            .to_ascii_lowercase()
+                                            .ends_with(&format!(".{ext}"))
+                                    });
+                                if is_image {
+                                    if let Some(texture) =
+                                        state.attachment_previews.get(&attachment.hash)
+                                    {
+                                        let response = components::add(
+                                            ui,
+                                            components::Image::new(texture)
+                                                .fit_to_exact_size(egui::vec2(220.0, 140.0))
+                                                .sense(Sense::click()),
+                                        );
+                                        if response.on_hover_text("open this image").clicked() {
+                                            actions.push(Action::OpenAttachment {
                                                 guild_id,
-                                                hash: attachment.hash,
+                                                attachment: attachment.clone(),
                                             });
                                         }
+                                        continue;
                                     }
-                                    let label = format!(
-                                        "[file: {}  {}]",
-                                        attachment.name,
-                                        file_size(attachment.size)
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(label).size(t.small).color(t.cyan),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("fetch and open this file")
-                                        .clicked()
+                                    if !state.attachment_preview_fetching.contains(&attachment.hash)
+                                        && !state
+                                            .attachment_preview_invalid
+                                            .contains(&attachment.hash)
                                     {
-                                        actions.push(Action::OpenAttachment {
+                                        actions.push(Action::LoadAttachmentPreview {
                                             guild_id,
-                                            attachment: attachment.clone(),
+                                            hash: attachment.hash,
                                         });
                                     }
                                 }
-                            });
-                        }
-                        if !message.reactions.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                                for reaction in &message.reactions {
-                                    let mine = state
-                                        .identity
-                                        .map(|author| reaction.authors.contains(&author))
-                                        .unwrap_or(false);
-                                    let label = format!(
-                                        "[{} {}]",
-                                        reaction_label(&reaction.emoji),
-                                        reaction.authors.len()
-                                    );
-                                    let mut button = egui::Button::new(
-                                        RichText::new(label).size(t.small).color(if mine {
-                                            t.bright
-                                        } else {
-                                            t.muted
-                                        }),
-                                    );
-                                    if mine {
-                                        button = button.fill(t.accent_dim);
-                                    }
-                                    if ui.add(button).clicked() {
-                                        actions.push(Action::ToggleReaction {
-                                            guild_id,
-                                            target: message.event_id,
-                                            emoji: reaction.emoji.clone(),
-                                            mine,
-                                        });
-                                    }
+                                let label = format!(
+                                    "[file: {}  {}]",
+                                    attachment.name,
+                                    file_size(attachment.size)
+                                );
+                                if components::add(
+                                    ui,
+                                    components::Button::new(
+                                        RichText::new(label).size(t.small).color(t.cyan),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("fetch and open this file")
+                                .clicked()
+                                {
+                                    actions.push(Action::OpenAttachment {
+                                        guild_id,
+                                        attachment: attachment.clone(),
+                                    });
                                 }
-                            });
-                        }
-                        ui.add_space(4.0);
-                    },
-                );
-            });
-        })
-        .response;
+                            }
+                        });
+                    }
+                    if !message.reactions.is_empty() {
+                        components::wrapped_row(ui, |ui| {
+                            components::gap(ui, egui::vec2(4.0, 3.0));
+                            for reaction in &message.reactions {
+                                let mine = state
+                                    .identity
+                                    .map(|author| reaction.authors.contains(&author))
+                                    .unwrap_or(false);
+                                let label = format!(
+                                    "[{} {}]",
+                                    reaction_label(&reaction.emoji),
+                                    reaction.authors.len()
+                                );
+                                let mut button = components::Button::new(
+                                    RichText::new(label).size(t.small).color(if mine {
+                                        t.bright
+                                    } else {
+                                        t.muted
+                                    }),
+                                );
+                                if mine {
+                                    button = button.fill(t.accent_dim);
+                                }
+                                if components::add(ui, button).clicked() {
+                                    actions.push(Action::ToggleReaction {
+                                        guild_id,
+                                        target: message.event_id,
+                                        emoji: reaction.emoji.clone(),
+                                        mine,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    components::space(ui, 4.0);
+                },
+            );
+        });
+    })
+    .response;
 
     // Remember the full row, including attachments and reactions drawn after
     // the band, so the next frame's hover region is the whole message.
@@ -2933,11 +3096,11 @@ pub(crate) fn message_row(
     });
 
     row_response.context_menu(|ui| {
-        if ui.button("[<] reply").clicked() {
+        if components::button(ui, "[<] reply").clicked() {
             actions.push(Action::Reply {
                 event_id: message.event_id,
             });
-            ui.close();
+            components::close_menu(ui);
         }
         if !message.deleted {
             for (emoji, label) in [
@@ -2949,29 +3112,29 @@ pub(crate) fn message_row(
                     .identity
                     .map(|author| message.reacted_by(emoji, author))
                     .unwrap_or(false);
-                if ui.button(label).clicked() {
+                if components::button(ui, label).clicked() {
                     actions.push(Action::ToggleReaction {
                         guild_id,
                         target: message.event_id,
                         emoji: emoji.to_string(),
                         mine,
                     });
-                    ui.close();
+                    components::close_menu(ui);
                 }
             }
-            if is_self && ui.button("[e] edit").clicked() {
+            if is_self && components::button(ui, "[e] edit").clicked() {
                 actions.push(Action::BeginEdit {
                     event_id: message.event_id,
                     body: message.body.clone(),
                 });
-                ui.close();
+                components::close_menu(ui);
             }
-            if is_self && ui.button("[x] delete").clicked() {
+            if is_self && components::button(ui, "[x] delete").clicked() {
                 actions.push(Action::DeleteMessage {
                     guild_id,
                     target: message.event_id,
                 });
-                ui.close();
+                components::close_menu(ui);
             }
         }
     });
@@ -3035,11 +3198,10 @@ fn thread_marker(
     }
     let text = format!(">>{count}");
     let font = FontId::monospace(m::TYPE_MICRO);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
+    let galley = components::painter(ui).layout_no_wrap(text.clone(), font, Color32::PLACEHOLDER);
     let padding = egui::vec2(5.0, 2.0);
-    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * padding, Sense::click());
+    let (rect, response) =
+        components::allocate_exact_size(ui, galley.size() + 2.0 * padding, Sense::click());
     let description = format!("Open thread {} on this message", thread.channel.name);
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
@@ -3053,7 +3215,7 @@ fn thread_marker(
             motion::state_time(ui.ctx()),
         );
         let fill = motion::blend(t.input, t.hover, hover);
-        let painter = ui.painter();
+        let painter = components::painter(ui);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
         painter.rect_stroke(
             rect,
@@ -3094,7 +3256,8 @@ fn message_control_band(
     row_left: f32,
 ) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, m::MESSAGE_BAND_H), Sense::hover());
+    let (rect, _) =
+        components::allocate_exact_size(ui, egui::vec2(width, m::MESSAGE_BAND_H), Sense::hover());
     // The previous frame's rect covers the whole message, including the
     // attachments and reactions drawn after this band.
     let row_rect = if previous_row.is_positive() {
@@ -3111,31 +3274,31 @@ fn message_control_band(
     // A menu opened from this band outlives the pointer leaving the row. While
     // any popup is open, keep every band's controls alive so the popup's owner
     // is rebuilt each frame; only the hovered or focused row paints its strip.
-    let menu_open = egui::Popup::is_any_open(ui.ctx());
+    let more_menu = row_id.with("more-menu");
+    let menu_open = components::any_menu_open(ui.ctx());
     if !(hovered || focused || band_holds_focus(ui.ctx(), message.event_id) || menu_open) {
         return;
     }
     if focused && ui.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.shift) {
         // The gate's Shift+F10 path opens the row's menu without a pointer.
-        egui::Popup::open_id(ui.ctx(), row_id.with("popup"));
+        components::open_menu(ui.ctx(), more_menu);
     }
 
     if hovered || focused {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
+        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
     }
 
     let inner = rect.shrink2(egui::vec2(6.0, 0.0));
-    let mut band = ui.new_child(
+    let mut band = components::new_child(
+        ui,
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
-    band.spacing_mut().item_spacing.x = 8.0;
+    components::row_gap(&mut band, 8.0);
     let mut control_ids = Vec::new();
 
     let react_menu = row_id.with("react-menu");
-    let more_menu = row_id.with("more-menu");
 
     if !message.deleted {
         let reply = components::band_button(
@@ -3224,7 +3387,7 @@ fn message_control_band(
                             emoji: emoji.to_string(),
                             mine,
                         });
-                        ui.close();
+                        components::close_menu(ui);
                     }
                 }
             },
@@ -3262,7 +3425,7 @@ fn message_control_band(
                 actions.push(Action::Reply {
                     event_id: message.event_id,
                 });
-                ui.close();
+                components::close_menu(ui);
             }
             if state.is_self(message.author) && !message.deleted {
                 if components::menu_item(
@@ -3280,7 +3443,7 @@ fn message_control_band(
                         event_id: message.event_id,
                         body: message.body.clone(),
                     });
-                    ui.close();
+                    components::close_menu(ui);
                 }
                 if components::menu_item(
                     ui,
@@ -3297,7 +3460,7 @@ fn message_control_band(
                         guild_id,
                         target: message.event_id,
                     });
-                    ui.close();
+                    components::close_menu(ui);
                 }
             }
             if components::menu_item(
@@ -3312,7 +3475,7 @@ fn message_control_band(
             .clicked()
             {
                 ui.ctx().copy_text(message.event_id.to_string());
-                ui.close();
+                components::close_menu(ui);
             }
             if !message.deleted
                 && components::menu_item(
@@ -3328,7 +3491,7 @@ fn message_control_band(
             {
                 // Copy the message as it was written, before Markdown rendering.
                 ui.ctx().copy_text(message.body.clone());
-                ui.close();
+                components::close_menu(ui);
             }
         },
     );
@@ -3353,7 +3516,8 @@ pub(crate) fn avatar_tile(
     t: &theme::Palette,
 ) -> egui::Response {
     let size = t.avatar;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let (rect, response) =
+        components::allocate_exact_size(ui, egui::vec2(size, size), Sense::hover());
     ui.ctx().accesskit_node_builder(response.id, |builder| {
         builder.set_label(format!("avatar {}", author.short()));
         builder.set_bounds(egui::accesskit::Rect {
@@ -3366,7 +3530,7 @@ pub(crate) fn avatar_tile(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let painter = ui.painter().with_clip_rect(rect);
+    let painter = components::painter(ui).with_clip_rect(rect);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
     painter.rect_stroke(
         rect,
@@ -3499,9 +3663,9 @@ fn render_body(ui: &mut egui::Ui, body: &str, t: &theme::Palette) {
             job.append(&span.text, 0.0, format);
         }
         if job.text.is_empty() {
-            ui.add_space(3.0);
+            components::space(ui, 3.0);
         } else {
-            ui.add(egui::Label::new(job).wrap());
+            components::add(ui, components::Label::new(job).wrap());
         }
     }
 }
@@ -3514,7 +3678,7 @@ pub(crate) fn draw_composer(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    egui::Panel::bottom("composer")
+    components::Panel::bottom("composer")
         .frame(
             egui::Frame::new()
                 .fill(t.bg)
@@ -3538,7 +3702,7 @@ pub(crate) fn draw_composer(
                     _ => format!("-- {} others are typing", names.len()),
                 };
                 let pulse = motion::pulse(ui.ctx());
-                ui.label(
+                components::label(ui,
                     RichText::new(text)
                         .size(m::TYPE_SMALL)
                         .color(motion::blend(t.faint, t.muted, pulse)),
@@ -3546,8 +3710,8 @@ pub(crate) fn draw_composer(
             }
 
             if let Some((_, author, body)) = state.reply_to.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(
+                components::row(ui, |ui| {
+                    components::label(ui,
                         RichText::new(format!(
                             "| re <{}>: {}",
                             state.display_name(author),
@@ -3562,8 +3726,8 @@ pub(crate) fn draw_composer(
                 });
             }
             if let Some((_, body)) = state.editing.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(
+                components::row(ui, |ui| {
+                    components::label(ui,
                         RichText::new(format!("| edit: {}", elide(&body, 70)))
                             .size(m::TYPE_SMALL)
                             .color(t.yellow),
@@ -3579,9 +3743,9 @@ pub(crate) fn draw_composer(
             // post, so a pending send is a real busy state, not a hint.
             if !state.pending_attachments.is_empty() {
                 let files: usize = state.pending_attachments.values().map(Vec::len).sum();
-                ui.horizontal(|ui| {
+                components::row(ui, |ui| {
                     crate::loading::spinner(ui);
-                    ui.label(
+                    components::label(ui,
                         RichText::new(format!(
                             "-- sending {files} attachment{} --",
                             if files == 1 { "" } else { "s" }
@@ -3598,10 +3762,10 @@ pub(crate) fn draw_composer(
                     .iter()
                     .map(|staged| (staged.attachment.name.clone(), staged.attachment.size))
                     .collect();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                components::wrapped_row(ui, |ui| {
+                    components::gap(ui, egui::vec2(4.0, 3.0));
                     for (index, (name, size)) in staged.into_iter().enumerate() {
-                        ui.label(
+                        components::label(ui,
                             RichText::new(format!("[file: {name}  {}]", file_size(size)))
                                 .size(m::TYPE_SMALL)
                                 .color(t.cyan),
@@ -3613,7 +3777,7 @@ pub(crate) fn draw_composer(
                 });
             }
 
-            ui.horizontal(|ui| {
+            components::row(ui, |ui| {
                 if icon_button(
                     ui,
                     Icon::Attach,
@@ -3627,12 +3791,12 @@ pub(crate) fn draw_composer(
                 }
             });
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(">").size(m::TYPE_HEADING).strong().color(t.accent));
+            components::row(ui, |ui| {
+                components::label(ui, RichText::new(">").size(m::TYPE_HEADING).strong().color(t.accent));
                 let width = (ui.available_width() - 76.0).max(120.0);
-                let response = ui.add_sized(
+                let response = components::add_sized(ui,
                     [width, 42.0],
-                    egui::TextEdit::multiline(&mut state.composer)
+                    components::TextField::multiline(&mut state.composer)
                         .frame(field_frame(t))
                         .hint_text("message")
                         .desired_rows(1)
@@ -3666,7 +3830,7 @@ pub(crate) fn draw_composer(
                     submit_composer(state, actions);
                 }
             });
-            ui.label(
+            components::label(ui,
                 RichText::new("enter: send   shift+enter: newline")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -3774,7 +3938,7 @@ pub(crate) fn draw_dialogs(
         Dialog::None => return,
     };
     let mut open = true;
-    egui::Window::new(format!("-- {title} --"))
+    components::Window::new(format!("-- {title} --"))
         .fade_in(true)
         .open(&mut open)
         .collapsible(false)
@@ -3795,9 +3959,9 @@ pub(crate) fn draw_dialogs(
         .show(ctx, |ui| {
             match state.dialog {
                 Dialog::CreateGuild => {
-                    ui.label(RichText::new("commune name").size(m::TYPE_LABEL).color(t.muted));
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    components::label(ui, RichText::new("commune name").size(m::TYPE_LABEL).color(t.muted));
+                    let response = components::add(ui,
+                        components::TextField::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
                     if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
@@ -3810,15 +3974,15 @@ pub(crate) fn draw_dialogs(
                     }
                 }
                 Dialog::CreateChannel => {
-                    ui.label(RichText::new("channel name").size(m::TYPE_LABEL).color(t.muted));
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    components::label(ui, RichText::new("channel name").size(m::TYPE_LABEL).color(t.muted));
+                    let response = components::add(ui,
+                        components::TextField::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     kind_picker(ui, state, t);
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     category_picker(ui, state, t);
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
@@ -3837,9 +4001,9 @@ pub(crate) fn draw_dialogs(
                     }
                 }
                 Dialog::CreateCategory => {
-                    ui.label(RichText::new("category name").size(m::TYPE_LABEL).color(t.muted));
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut state.dialog_input).frame(field_frame(t)),
+                    components::label(ui, RichText::new("category name").size(m::TYPE_LABEL).color(t.muted));
+                    let response = components::add(ui,
+                        components::TextField::singleline(&mut state.dialog_input).frame(field_frame(t)),
                     );
                     if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
@@ -3855,7 +4019,7 @@ pub(crate) fn draw_dialogs(
                 }
                 Dialog::CreateThread => {
                     let Some((parent_channel, parent_message)) = state.thread_parent else {
-                        ui.label(
+                        components::label(ui,
                             RichText::new("no message is selected for a thread")
                                 .size(m::TYPE_SMALL)
                                 .color(t.muted),
@@ -3866,21 +4030,20 @@ pub(crate) fn draw_dialogs(
                         .channel_view(parent_channel)
                         .map(|channel| channel.name.clone())
                         .unwrap_or_else(|| short_id(&parent_channel.to_string()));
-                    ui.label(
+                    components::label(ui,
                         RichText::new(format!("thread under #{parent}"))
                             .size(m::TYPE_LABEL)
                             .color(t.muted),
                     );
                     let name_label =
-                        ui.label(RichText::new("thread name").size(m::TYPE_LABEL).color(t.muted));
-                    let response = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut state.dialog_input)
+                        components::label(ui, RichText::new("thread name").size(m::TYPE_LABEL).color(t.muted));
+                    let response = components::add(ui,
+                            components::TextField::singleline(&mut state.dialog_input)
                                 .frame(field_frame(t))
                                 .hint_text("thread name"),
                         )
                         .labelled_by(name_label.id);
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     if primary_button(ui, "[ create ]", t).clicked()
                         || (response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter)))
@@ -3900,14 +4063,14 @@ pub(crate) fn draw_dialogs(
                 }
                 Dialog::ChannelSettings => {
                     let Some(channel_id) = state.channel_target else {
-                        ui.label(RichText::new("no channel selected").color(t.faint));
+                        components::label(ui, RichText::new("no channel selected").color(t.faint));
                         return;
                     };
                     let Some(channel) = state.channel_view(channel_id).cloned() else {
-                        ui.label(RichText::new("that channel no longer exists").color(t.faint));
+                        components::label(ui, RichText::new("that channel no longer exists").color(t.faint));
                         return;
                     };
-                    ui.label(
+                    components::label(ui,
                         RichText::new(format!(
                             "{} {}  ({})",
                             channel.kind.glyph(),
@@ -3917,22 +4080,21 @@ pub(crate) fn draw_dialogs(
                         .size(m::TYPE_LABEL)
                         .color(t.bright),
                     );
-                    ui.label(
+                    components::label(ui,
                         RichText::new(format!("identity {}", channel.id))
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
-                    ui.separator();
-                    ui.label(RichText::new("name").size(m::TYPE_LABEL).color(t.muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.rename_input).frame(field_frame(t)),
+                    components::separator(ui);
+                    components::label(ui, RichText::new("name").size(m::TYPE_LABEL).color(t.muted));
+                    components::add(ui,
+                        components::TextField::singleline(&mut state.rename_input).frame(field_frame(t)),
                     );
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     category_picker(ui, state, t);
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     let muted = state.is_muted_channel(channel_id);
-                    if ui
-                        .button(if muted {
+                    if components::button(ui, if muted {
                             "[ unmute channel ]"
                         } else {
                             "[ mute channel ]"
@@ -3946,8 +4108,8 @@ pub(crate) fn draw_dialogs(
                             muted,
                         });
                     }
-                    ui.separator();
-                    ui.horizontal(|ui| {
+                    components::separator(ui);
+                    components::row(ui, |ui| {
                         if primary_button(ui, "[ apply ]", t).clicked()
                             && let Some(guild_id) = state.selected_guild
                         {
@@ -3974,15 +4136,15 @@ pub(crate) fn draw_dialogs(
                     });
                 }
                 Dialog::Join => {
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "paste the invite your friend sent, then press [ join ]. the code is the whole invitation.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.text),
                     );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.join_code)
+                    components::add(ui,
+                        components::TextField::multiline(&mut state.join_code)
                             .frame(field_frame(t))
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
@@ -3994,7 +4156,7 @@ pub(crate) fn draw_dialogs(
                             actions.push(Action::JoinGuild { code });
                         }
                     }
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "your friend's commune must be online while you join. after that, this machine remembers the commune and brings it back online next launch.",
                         )
@@ -4007,16 +4169,16 @@ pub(crate) fn draw_dialogs(
                         .selected_guild
                         .is_some_and(|guild| state.can_invite(guild));
                     let addresses = state.invite_addresses();
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "this code is the whole invitation. send it to your friend, then have them open ovvc, choose [ join a friend ] in setup, paste it, and press [ join ].",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.text),
                     );
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     if state.invite_code.is_empty() {
-                        ui.label(
+                        components::label(ui,
                             RichText::new(
                                 "ovvc puts one of these addresses into the code. your friend's app dials the first one it can reach.",
                             )
@@ -4024,7 +4186,7 @@ pub(crate) fn draw_dialogs(
                             .color(t.muted),
                         );
                         if !can_invite {
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(
                                     "take the commune online from settings > network first, then come back. a wildcard or loopback address is not put into an invite.",
                                 )
@@ -4032,7 +4194,7 @@ pub(crate) fn draw_dialogs(
                                 .color(t.yellow),
                             );
                         } else if addresses.is_empty() {
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(
                                     "no shareable address yet: wait a moment for a listener, or set the public invite address in settings > network.",
                                 )
@@ -4042,14 +4204,14 @@ pub(crate) fn draw_dialogs(
                         }
                         if !addresses.is_empty() {
                             if state.streamer_mode {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new("[ addresses hidden while streaming ]")
                                         .size(m::TYPE_MICRO)
                                         .color(t.yellow),
                                 );
                             } else {
                                 for address in &addresses {
-                                    ui.label(
+                                    components::label(ui,
                                         RichText::new(format!("  {address}"))
                                             .size(m::TYPE_MICRO)
                                             .color(t.muted),
@@ -4057,10 +4219,10 @@ pub(crate) fn draw_dialogs(
                                 }
                             }
                         }
-                        ui.add_space(4.0);
-                        let create = ui.add_enabled(
+                        components::space(ui, 4.0);
+                        let create = components::add_enabled(ui,
                             can_invite,
-                            egui::Button::new(
+                            components::Button::new(
                                 RichText::new("[i] create invite").size(m::TYPE_LABEL).color(
                                     if can_invite { t.select_fg } else { t.faint },
                                 ),
@@ -4072,7 +4234,7 @@ pub(crate) fn draw_dialogs(
                         {
                             actions.push(Action::CreateInvite { guild_id });
                         }
-                        ui.label(
+                        components::label(ui,
                             RichText::new(
                                 "same network: a local address is enough. different networks: forward the listen port on the router and set the public invite address in settings > network.",
                             )
@@ -4080,19 +4242,19 @@ pub(crate) fn draw_dialogs(
                             .color(t.muted),
                         );
                     } else if state.streamer_mode {
-                        ui.label(
+                        components::label(ui,
                             RichText::new("[ invite code hidden while streaming ]")
                                 .size(m::TYPE_SMALL)
                                 .color(t.yellow),
                         );
-                        ui.label(
+                        components::label(ui,
                             RichText::new("turn streamer mode off in settings > privacy to copy it")
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     } else {
-                        let response = ui.add(
-                            egui::TextEdit::multiline(&mut state.invite_code)
+                        let response = components::add(ui,
+                            components::TextField::multiline(&mut state.invite_code)
                                 .frame(field_frame(t))
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
@@ -4100,7 +4262,7 @@ pub(crate) fn draw_dialogs(
                         ui.ctx().accesskit_node_builder(response.id, |builder| {
                             builder.set_label("invite code");
                         });
-                        ui.horizontal(|ui| {
+                        components::row(ui, |ui| {
                             if icon_button(ui, Icon::Copy, "copy", "Copy the invite code", t).clicked() {
                                 ui.ctx().copy_text(state.invite_code.clone());
                             }
@@ -4111,7 +4273,7 @@ pub(crate) fn draw_dialogs(
                                 actions.push(Action::CreateInvite { guild_id });
                             }
                         });
-                        ui.label(
+                        components::label(ui,
                             RichText::new(
                                 "the commune must stay online while your friend joins. the code is a bearer code: anyone holding it can join.",
                             )
@@ -4119,8 +4281,8 @@ pub(crate) fn draw_dialogs(
                             .color(t.muted),
                         );
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    components::space(ui, 4.0);
+                    components::row(ui, |ui| {
                         if icon_button(ui, Icon::Close, "close", "Close this window", t).clicked() {
                             state.dialog = Dialog::None;
                         }
@@ -4150,8 +4312,8 @@ pub(crate) fn draw_dialogs(
                         })
                         .map(|guild| guild.name.clone())
                         .unwrap_or_else(|| "this commune".to_string());
-                    ui.add(
-                        egui::Label::new(
+                    components::add(ui,
+                        components::Label::new(
                             RichText::new(format!(
                                 "Leave {name}? The history stays on this device; rejoin with an invite."
                             ))
@@ -4160,8 +4322,8 @@ pub(crate) fn draw_dialogs(
                         )
                         .wrap(),
                     );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    components::space(ui, 8.0);
+                    components::row(ui, |ui| {
                         if primary_button(ui, "[ leave commune ]", t).clicked() {
                             if let Some(guild_id) = state.commune_action {
                                 actions.push(Action::LeaveGuild { guild_id });
@@ -4184,8 +4346,8 @@ pub(crate) fn draw_dialogs(
                         })
                         .map(|guild| guild.name.clone())
                         .unwrap_or_else(|| "this commune".to_string());
-                    ui.add(
-                        egui::Label::new(
+                    components::add(ui,
+                        components::Label::new(
                             RichText::new(format!(
                                 "Delete {name} from this device? This removes the local copy and its history. Other members keep their copy; this cannot be undone."
                             ))
@@ -4194,8 +4356,8 @@ pub(crate) fn draw_dialogs(
                         )
                         .wrap(),
                     );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    components::space(ui, 8.0);
+                    components::row(ui, |ui| {
                         if primary_button(ui, "[ delete from this device ]", t).clicked() {
                             if let Some(guild_id) = state.commune_action {
                                 actions.push(Action::DeleteGuild { guild_id });
@@ -4227,7 +4389,8 @@ pub(crate) fn draw_dialogs(
 /// action and expected cause from the registry, never from a daemon message.
 fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     if state.error_entries.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("no errors recorded")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -4245,7 +4408,7 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                 .map(|entry| entry.code.to_string());
         }
 
-        egui::ScrollArea::vertical()
+        components::Scroll::vertical()
             .id_salt("errors-list")
             .max_height(260.0)
             .auto_shrink([false, false])
@@ -4269,16 +4432,16 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
                         ),
                         72,
                     );
-                    if ui
-                        .selectable_label(
-                            selected,
-                            RichText::new(row).size(m::TYPE_SMALL).color(if selected {
-                                t.select_fg
-                            } else {
-                                t.text
-                            }),
-                        )
-                        .clicked()
+                    if components::selectable_label(
+                        ui,
+                        selected,
+                        RichText::new(row).size(m::TYPE_SMALL).color(if selected {
+                            t.select_fg
+                        } else {
+                            t.text
+                        }),
+                    )
+                    .clicked()
                     {
                         state.error_selected = Some(entry.code.to_string());
                     }
@@ -4286,34 +4449,39 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
             });
     }
 
-    ui.separator();
+    components::separator(ui);
     let selected = state
         .error_selected
         .as_deref()
         .and_then(ovvc_frontend::error_code_by_id);
     if let Some(code) = selected {
         let (kind, colour) = alert_style(Some(code.class), t);
-        ui.add(
-            egui::Label::new(
+        components::add(
+            ui,
+            components::Label::new(
                 RichText::new(format!("{kind}  {}  {}", code.id, code.title))
                     .size(m::TYPE_LABEL)
                     .color(colour),
             )
             .wrap(),
         );
-        ui.add(
-            egui::Label::new(RichText::new(code.detail).size(m::TYPE_SMALL).color(t.text)).wrap(),
+        components::add(
+            ui,
+            components::Label::new(RichText::new(code.detail).size(m::TYPE_SMALL).color(t.text))
+                .wrap(),
         );
-        ui.add(
-            egui::Label::new(
+        components::add(
+            ui,
+            components::Label::new(
                 RichText::new(format!("do: {}", code.action))
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             )
             .wrap(),
         );
-        ui.add(
-            egui::Label::new(
+        components::add(
+            ui,
+            components::Label::new(
                 RichText::new(format!("expected cause: {}", code.class.expected_cause()))
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
@@ -4322,8 +4490,8 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         );
     }
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    components::space(ui, 6.0);
+    components::row(ui, |ui| {
         if icon_button(ui, Icon::Close, "close", "Close the error list", t).clicked() {
             state.dialog = Dialog::None;
         }
@@ -4335,9 +4503,9 @@ fn errors_panel(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
 }
 
 fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("kind").size(m::TYPE_SMALL).color(t.muted));
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
+        components::label(ui, RichText::new("kind").size(m::TYPE_SMALL).color(t.muted));
         #[allow(unused_mut)]
         let mut kinds = vec![
             ChannelKind::Text,
@@ -4347,7 +4515,7 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
         #[cfg(feature = "unbacked-ui")]
         kinds.push(ChannelKind::Forum);
         for kind in kinds {
-            let mut button = egui::Button::new(
+            let mut button = components::Button::new(
                 RichText::new(format!("[{} {}]", kind.glyph(), kind.label()))
                     .size(m::TYPE_SMALL)
                     .color(if state.channel_kind == kind {
@@ -4359,7 +4527,7 @@ fn kind_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
             if state.channel_kind == kind {
                 button = button.fill(t.select_bg);
             }
-            if ui.add(button).clicked() {
+            if components::add(ui, button).clicked() {
                 state.channel_kind = kind;
             }
         }
@@ -4373,22 +4541,27 @@ fn category_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) 
         .find(|category| Some(category.id) == state.channel_parent)
         .map(|category| category.name.clone())
         .unwrap_or_else(|| "root".to_string());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("category").size(m::TYPE_SMALL).color(t.muted));
-        egui::ComboBox::from_id_salt("category-picker")
+    components::row(ui, |ui| {
+        components::row_gap(ui, 4.0);
+        components::label(
+            ui,
+            RichText::new("category").size(m::TYPE_SMALL).color(t.muted),
+        );
+        components::ComboBox::from_id_salt("category-picker")
             .selected_text(RichText::new(format!("-- {current} --")).size(m::TYPE_SMALL))
             .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(state.channel_parent.is_none(), "root")
+                if components::selectable_label(ui, state.channel_parent.is_none(), "root")
                     .clicked()
                 {
                     state.channel_parent = None;
                 }
                 for category in &categories {
-                    if ui
-                        .selectable_label(state.channel_parent == Some(category.id), &category.name)
-                        .clicked()
+                    if components::selectable_label(
+                        ui,
+                        state.channel_parent == Some(category.id),
+                        &category.name,
+                    )
+                    .clicked()
                     {
                         state.channel_parent = Some(category.id);
                     }
@@ -4425,11 +4598,12 @@ fn update_video_options(
 /// call's audio stats; a settings page outside a call has no meter to show.
 fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &theme::Palette) {
     let level = (audio.rms / 8000.0).clamp(0.0, 1.0);
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, _) = components::allocate_exact_size(
+        ui,
         egui::vec2(ui.available_width().min(320.0), 8.0),
         Sense::hover(),
     );
-    let painter = ui.painter();
+    let painter = components::painter(ui);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
     painter.rect_stroke(
         rect,
@@ -4444,7 +4618,8 @@ fn microphone_meter(ui: &mut egui::Ui, audio: &ovvc_ipc::VoiceAudioStats, t: &th
             if level > 0.9 { t.red } else { t.green },
         );
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new(format!("{:.0}% · input meter", level * 100.0))
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -4458,8 +4633,8 @@ fn video_preview(ui: &mut egui::Ui, texture: &egui::TextureHandle, t: &theme::Pa
     let [width, height] = texture.resolution();
     let aspect = width as f32 / height.max(1) as f32;
     let size = fit_within_size(egui::vec2(ui.available_width().min(320.0), 240.0), aspect);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
+    let (rect, _) = components::allocate_exact_size(ui, size, Sense::hover());
+    let painter = components::painter(ui);
     painter.rect_filled(rect, egui::CornerRadius::ZERO, t.input);
     painter.rect_stroke(
         rect,
@@ -4503,13 +4678,11 @@ fn audio_device_picker(
             })
             .unwrap_or_else(|| current.to_string())
     };
-    let response = egui::ComboBox::from_id_salt(id_salt)
+    let response = components::ComboBox::from_id_salt(id_salt)
         .selected_text(RichText::new(selected_text).size(m::TYPE_SMALL))
         .width(240.0)
         .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(current == "default", "default (system)")
-                .clicked()
+            if components::selectable_label(ui, current == "default", "default (system)").clicked()
             {
                 chosen = Some("default".to_string());
             }
@@ -4523,7 +4696,7 @@ fn audio_device_picker(
                 } else {
                     device.description.clone()
                 };
-                let response = ui.selectable_label(selected, label);
+                let response = components::selectable_label(ui, selected, label);
                 // The stable name is what the backend opens; the friendly
                 // description is what the person reads. Keep the name available
                 // as a tooltip instead of putting a device path in the row.
@@ -4552,8 +4725,8 @@ fn audio_device_picker(
 /// to `theme.toml`, so the next launch starts in the same one.
 fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
     let current = theme::active(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for preset in theme::Preset::all() {
             let selected = current == *preset;
             let response = option_button(
@@ -4575,12 +4748,14 @@ fn theme_picker(ui: &mut egui::Ui, state: &mut AppState, t: &theme::Palette) {
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new(current.description())
             .size(m::TYPE_MICRO)
             .color(t.muted),
     );
-    ui.label(
+    components::label(
+        ui,
         RichText::new("applied live and remembered for the next launch")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -4599,7 +4774,8 @@ fn profile_panel(
     t: &theme::Palette,
 ) {
     let Some(author) = state.profile_author else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("no profile selected")
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
@@ -4619,8 +4795,9 @@ fn profile_panel(
         .and_then(|guild| state.member_role_colour(guild, author))
         .map(|colour| role_colour(colour, t))
         .unwrap_or(if is_self { t.accent } else { t.bright });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
+    components::wrapped_row(ui, |ui| {
+        components::label(
+            ui,
             RichText::new(if is_self {
                 format!("{name} (you)")
             } else {
@@ -4630,7 +4807,8 @@ fn profile_panel(
             .strong()
             .color(name_tint),
         );
-        ui.label(
+        components::label(
+            ui,
             RichText::new(if state.streamer_mode {
                 "id hidden while streaming".to_string()
             } else {
@@ -4659,15 +4837,17 @@ fn profile_panel(
             .into_iter()
             .filter(|role| !held_ids.contains(&role.id))
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 6.0);
+            components::label(
+                ui,
                 RichText::new("roles")
                     .size(m::SETTINGS_METADATA)
                     .color(t.muted),
             );
             if revocable.is_empty() {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new("-- none beyond @everyone --")
                         .size(m::SETTINGS_RAIL_LABEL)
                         .color(t.muted),
@@ -4675,7 +4855,8 @@ fn profile_panel(
             }
             for (role, manageable) in &revocable {
                 role_swatch(ui, role.colour, 8.0, t);
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(&role.name)
                         .size(m::SETTINGS_RAIL_LABEL)
                         .color(role_colour(role.colour, t)),
@@ -4700,9 +4881,10 @@ fn profile_panel(
             }
         });
         if writable && !assignable.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 6.0);
+                components::label(
+                    ui,
                     RichText::new("assign")
                         .size(m::SETTINGS_METADATA)
                         .color(t.muted),
@@ -4728,20 +4910,23 @@ fn profile_panel(
     }
 
     if let Some(profile) = &profile {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 8.0);
+            components::label(
+                ui,
                 RichText::new(format!("joined {}", format_date(profile.joined_at)))
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(format!("messages {}", profile.message_count))
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
             if profile.last_activity > 0 {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(format!(
                         "last activity {} {}",
                         format_date(profile.last_activity),
@@ -4751,7 +4936,8 @@ fn profile_panel(
                     .color(t.muted),
                 );
             } else {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new("last activity never")
                         .size(m::TYPE_MICRO)
                         .color(t.muted),
@@ -4759,24 +4945,27 @@ fn profile_panel(
             }
         });
         if profile.updated_at == 0 {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("this profile has never been published")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
         }
     } else if state.profile_loading || state.profile_stale {
-        ui.horizontal(|ui| {
+        components::row(ui, |ui| {
             crate::loading::spinner(ui);
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("-- loading profile --")
                     .size(m::TYPE_LABEL)
                     .color(t.muted),
             );
         });
     } else {
-        ui.horizontal(|ui| {
-            ui.label(
+        components::row(ui, |ui| {
+            components::label(
+                ui,
                 RichText::new("-- profile unavailable --")
                     .size(m::TYPE_LABEL)
                     .color(t.yellow),
@@ -4787,31 +4976,37 @@ fn profile_panel(
         });
     }
 
-    ui.separator();
+    components::separator(ui);
 
     if state.profile_editing {
-        ui.label(RichText::new("about").size(m::TYPE_LABEL).color(t.muted));
-        ui.add(
-            egui::TextEdit::multiline(&mut state.profile_about)
+        components::label(
+            ui,
+            RichText::new("about").size(m::TYPE_LABEL).color(t.muted),
+        );
+        components::add(
+            ui,
+            components::TextField::multiline(&mut state.profile_about)
                 .frame(field_frame(t))
                 .desired_rows(4)
                 .desired_width(f32::INFINITY)
                 .hint_text("a short introduction"),
         );
-        ui.add_space(4.0);
-        ui.label(
+        components::space(ui, 4.0);
+        components::label(
+            ui,
             RichText::new("links (one http(s) link per line)")
                 .size(m::TYPE_LABEL)
                 .color(t.muted),
         );
-        ui.add(
-            egui::TextEdit::multiline(&mut state.profile_links)
+        components::add(
+            ui,
+            components::TextField::multiline(&mut state.profile_links)
                 .frame(field_frame(t))
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text("https://example.com"),
         );
-        ui.label(
+        components::label(ui,
             RichText::new(format!(
                 "about {} / {MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes",
                 state.profile_about.len()
@@ -4819,13 +5014,14 @@ fn profile_panel(
             .size(m::TYPE_MICRO)
             .color(t.muted),
         );
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        components::space(ui, 4.0);
+        components::row(ui, |ui| {
             let saving = state.profile_saving;
             let save = if saving {
-                ui.add_enabled(
+                components::add_enabled(
+                    ui,
                     false,
-                    egui::Button::new(
+                    components::Button::new(
                         RichText::new("[~] saving...")
                             .size(m::TYPE_LABEL)
                             .color(t.muted),
@@ -4854,14 +5050,16 @@ fn profile_panel(
     if let Some(profile) = &profile {
         section_header(ui, "about", t);
         if profile.about.trim().is_empty() {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("(no about)")
                     .size(m::TYPE_LABEL)
                     .color(t.muted),
             );
         } else {
-            ui.add(
-                egui::Label::new(
+            components::add(
+                ui,
+                components::Label::new(
                     RichText::new(profile.about.clone())
                         .size(t.body)
                         .color(t.text),
@@ -4869,16 +5067,20 @@ fn profile_panel(
                 .wrap(),
             );
         }
-        ui.add_space(4.0);
+        components::space(ui, 4.0);
         section_header(ui, "links", t);
         if profile.links.is_empty() {
-            ui.label(RichText::new("(none)").size(m::TYPE_SMALL).color(t.muted));
+            components::label(
+                ui,
+                RichText::new("(none)").size(m::TYPE_SMALL).color(t.muted),
+            );
         } else {
             // This frontend has no link-opening helper, so links are shown as
             // text instead of shelling out to a browser.
             for link in &profile.links {
-                ui.add(
-                    egui::Label::new(
+                components::add(
+                    ui,
+                    components::Label::new(
                         RichText::new(link.clone())
                             .size(m::TYPE_SMALL)
                             .color(t.cyan),
@@ -4889,20 +5091,20 @@ fn profile_panel(
         }
     }
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    components::space(ui, 6.0);
+    components::row(ui, |ui| {
         if is_self {
             let can_edit = profile.is_some();
-            if ui
-                .add_enabled(
-                    can_edit,
-                    egui::Button::new(
-                        RichText::new("[e] edit profile")
-                            .size(m::TYPE_LABEL)
-                            .color(if can_edit { t.bright } else { t.faint }),
-                    ),
-                )
-                .clicked()
+            if components::add_enabled(
+                ui,
+                can_edit,
+                components::Button::new(
+                    RichText::new("[e] edit profile")
+                        .size(m::TYPE_LABEL)
+                        .color(if can_edit { t.bright } else { t.faint }),
+                ),
+            )
+            .clicked()
             {
                 state.begin_profile_edit();
             }
@@ -4916,14 +5118,16 @@ fn profile_panel(
                 .unwrap_or(FriendState::None);
             if friend_state == FriendState::None
                 && let Some(guild_id) = state.profile_guild
-                && ui
-                    .add(egui::Button::new(
+                && components::add(
+                    ui,
+                    components::Button::new(
                         RichText::new("[+] add friend")
                             .size(m::TYPE_LABEL)
                             .color(t.bright),
-                    ))
-                    .on_hover_text("send a friend request through this commune")
-                    .clicked()
+                    ),
+                )
+                .on_hover_text("send a friend request through this commune")
+                .clicked()
             {
                 actions.push(Action::SendFriendRequest {
                     guild_id,
@@ -4937,18 +5141,18 @@ fn profile_panel(
                 } else {
                     "[ message ]"
                 };
-                if ui
-                    .add_enabled(
-                        !opening,
-                        egui::Button::new(
-                            RichText::new(label).size(m::TYPE_LABEL).color(if opening {
-                                t.muted
-                            } else {
-                                t.bright
-                            }),
-                        ),
-                    )
-                    .clicked()
+                if components::add_enabled(
+                    ui,
+                    !opening,
+                    components::Button::new(
+                        RichText::new(label).size(m::TYPE_LABEL).color(if opening {
+                            t.muted
+                        } else {
+                            t.bright
+                        }),
+                    ),
+                )
+                .clicked()
                 {
                     state.dm_opening = Some(author);
                     actions.push(Action::OpenDirectMessage {
@@ -4981,7 +5185,7 @@ fn floor_is_empty(view: &PolicyView) -> bool {
 /// underneath a full-page view, so each page owns its own header.
 fn page_header(ui: &mut egui::Ui, id: &str, title: &str, t: &theme::Palette) -> bool {
     let mut close = false;
-    egui::Panel::top(egui::Id::unique(id))
+    components::Panel::top(egui::Id::unique(id))
         .exact_size(m::TOP_BAR_H)
         .frame(
             egui::Frame::new()
@@ -4990,14 +5194,15 @@ fn page_header(ui: &mut egui::Ui, id: &str, title: &str, t: &theme::Palette) -> 
                 .inner_margin(egui::Margin::symmetric(m::TOP_BAR_PAD_X, m::TOP_BAR_PAD_Y)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(
+            components::centered_row(ui, |ui| {
+                components::label(
+                    ui,
                     RichText::new(title)
                         .size(m::TYPE_HEADING)
                         .strong()
                         .color(t.bright),
                 );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, "close", "Close this page", t).clicked() {
                         close = true;
                     }
@@ -5055,13 +5260,19 @@ fn settings_label(
     t: &theme::Palette,
 ) -> egui::Response {
     record_settings_row(ui, label);
-    ui.add_space(preferences::padding(ui.ctx()));
-    ui.horizontal(|ui| {
-        ui.set_min_height(preferences::row_height(ui.ctx()));
-        let response = ui.label(RichText::new(label).size(m::SETTINGS_NAME).color(t.text));
+    components::space(ui, preferences::padding(ui.ctx()));
+    components::row(ui, |ui| {
+        components::set_min_height(ui, preferences::row_height(ui.ctx()));
+        let response = components::label(
+            ui,
+            RichText::new(label).size(m::SETTINGS_NAME).color(t.text),
+        );
         if let Some(tag) = tag {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(tag).size(m::SETTINGS_METADATA).color(t.muted));
+            components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+                components::label(
+                    ui,
+                    RichText::new(tag).size(m::SETTINGS_METADATA).color(t.muted),
+                );
             });
         }
         response
@@ -5070,7 +5281,10 @@ fn settings_label(
 }
 
 fn settings_value(ui: &mut egui::Ui, value: &str, t: &theme::Palette) {
-    ui.label(RichText::new(value).size(m::SETTINGS_DESC).color(t.text));
+    components::label(
+        ui,
+        RichText::new(value).size(m::SETTINGS_DESC).color(t.text),
+    );
 }
 
 /// Change the global level and persist it. Only a real change pushes an
@@ -5091,20 +5305,21 @@ fn detail_slider(
     t: &theme::Palette,
 ) {
     let width = ui.available_width().min(300.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click_and_drag());
+    let (rect, response) =
+        components::allocate_exact_size(ui, egui::vec2(width, 30.0), Sense::click_and_drag());
     let track_y = rect.top() + 8.0;
     let half = m::SLIDER_TRACK / 2.0;
     let left = rect.left() + 4.0;
     let right = rect.right() - 4.0;
     let current = state.detail_level.index();
     let fraction = ui.ctx().animate_value_with_time(
-        ui.scope_id().with("detail_slider_thumb"),
+        components::scope_id(ui).with("detail_slider_thumb"),
         current as f32 / 2.0,
         motion::select_time(ui.ctx()),
     );
     let thumb_x = left + (right - left) * fraction;
 
-    let painter = ui.painter();
+    let painter = components::painter(ui);
     painter.rect_filled(
         egui::Rect::from_min_max(
             egui::pos2(left, track_y - half),
@@ -5356,7 +5571,8 @@ fn settings_nav_row(
 ) -> egui::Response {
     let icon_size = 14.0;
     let padding = 8.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, m::INTERACT_H), Sense::click());
+    let (rect, response) =
+        components::allocate_exact_size(ui, egui::vec2(width, m::INTERACT_H), Sense::click());
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::Button);
         node.set_label(tab.label());
@@ -5377,15 +5593,19 @@ fn settings_nav_row(
                 crate::motion::blend(t.muted, t.bright, hover),
             )
         };
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(rect.left() + padding + icon_size / 2.0, rect.center().y),
             egui::vec2(icon_size, icon_size),
         );
-        crate::widgets::paint_icon(ui.painter(), icon_rect, settings_tab_icon(tab), foreground);
+        crate::widgets::paint_icon(
+            components::painter(ui),
+            icon_rect,
+            settings_tab_icon(tab),
+            foreground,
+        );
         if rect.width() > icon_size + padding * 2.0 + 8.0 {
-            ui.painter().text(
+            components::painter(ui).text(
                 egui::pos2(rect.left() + padding + icon_size + 6.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 tab.label(),
@@ -5412,11 +5632,12 @@ fn settings_nav(
     width: f32,
     scope: SettingsScope,
 ) {
-    ui.vertical(|ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut state.settings_search)
+    components::column(ui, |ui| {
+        components::set_min_width(ui, width);
+        components::set_max_width(ui, width);
+        let search = components::add(
+            ui,
+            components::TextField::singleline(&mut state.settings_search)
                 .frame(field_frame(t))
                 // The frame adds horizontal padding; asking for the full nav
                 // width would push the rail past the window and clip the
@@ -5427,26 +5648,27 @@ fn settings_nav(
         search.widget_info(|| {
             egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "search settings")
         });
-        ui.add_space(8.0);
+        components::space(ui, 8.0);
 
         let tabs = settings_filtered_tabs(state, scope);
-        egui::ScrollArea::vertical()
+        components::Scroll::vertical()
             .id_salt("settings-nav")
             .auto_shrink([true, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                components::column_gap(ui, 2.0);
                 let mut previous_scope: Option<SettingsScope> = None;
                 for tab in &tabs {
                     if previous_scope != Some(tab.scope()) {
                         if previous_scope.is_some() {
-                            ui.add_space(8.0);
+                            components::space(ui, 8.0);
                         }
-                        ui.label(
+                        components::label(
+                            ui,
                             RichText::new(tab.scope().label())
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
-                        ui.add_space(2.0);
+                        components::space(ui, 2.0);
                         previous_scope = Some(tab.scope());
                     }
                     if settings_nav_row(ui, *tab, state.settings_tab == *tab, width, t).clicked() {
@@ -5454,7 +5676,8 @@ fn settings_nav(
                     }
                 }
                 if tabs.is_empty() {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new("no section matches")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
@@ -5471,7 +5694,7 @@ fn settings_nav(
 #[cfg(feature = "unbacked-ui")]
 fn planned_row(ui: &mut egui::Ui, label: &'static str, reason: &str, t: &theme::Palette) {
     settings_label(ui, label, Some("planned"), t);
-    ui.label(RichText::new(reason).size(m::TYPE_SMALL).color(t.muted));
+    components::label(ui, RichText::new(reason).size(m::TYPE_SMALL).color(t.muted));
     row_divider(ui, t);
 }
 
@@ -5800,8 +6023,9 @@ fn setting_has_preview(key: &str) -> bool {
 }
 
 fn preview_caption(ui: &mut egui::Ui, caption: &str, t: &theme::Palette) {
-    ui.add_space(m::SETTINGS_NAME_DESC_GAP);
-    ui.label(
+    components::space(ui, m::SETTINGS_NAME_DESC_GAP);
+    components::label(
+        ui,
         RichText::new(caption)
             .size(m::SETTINGS_METADATA)
             .color(t.muted),
@@ -5810,15 +6034,15 @@ fn preview_caption(ui: &mut egui::Ui, caption: &str, t: &theme::Palette) {
 
 fn preview_theme(ui: &mut egui::Ui, t: &theme::Palette) {
     preview_caption(ui, "preview: theme palette", t);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+    components::row(ui, |ui| {
+        components::row_gap(ui, 0.0);
         for color in [
             t.bg, t.panel, t.chat, t.hover, t.border, t.accent, t.text, t.muted, t.faint,
         ] {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::ZERO, color);
-            ui.painter().rect_stroke(
+            let (rect, _) =
+                components::allocate_exact_size(ui, egui::vec2(14.0, 14.0), Sense::hover());
+            components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, color);
+            components::painter(ui).rect_stroke(
                 rect,
                 egui::CornerRadius::ZERO,
                 Stroke::new(1.0, t.border),
@@ -5826,15 +6050,19 @@ fn preview_theme(ui: &mut egui::Ui, t: &theme::Palette) {
             );
         }
     });
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("ada").size(m::TYPE_SMALL).color(t.accent));
-        ui.label(
+    components::row(ui, |ui| {
+        components::label(ui, RichText::new("ada").size(m::TYPE_SMALL).color(t.accent));
+        components::label(
+            ui,
             RichText::new("the build is green")
                 .size(m::TYPE_SMALL)
                 .color(t.text),
         );
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("12:04").size(m::TYPE_MICRO).color(t.muted));
+        components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+            components::label(
+                ui,
+                RichText::new("12:04").size(m::TYPE_MICRO).color(t.muted),
+            );
         });
     });
 }
@@ -5852,8 +6080,8 @@ fn preview_reduced_motion(ui: &mut egui::Ui, state: &AppState, t: &theme::Palett
         t,
     );
     let width = ui.available_width().clamp(60.0, 220.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
-    ui.painter().rect_stroke(
+    let (rect, _) = components::allocate_exact_size(ui, egui::vec2(width, 18.0), Sense::hover());
+    components::painter(ui).rect_stroke(
         rect,
         egui::CornerRadius::ZERO,
         Stroke::new(1.0, t.border),
@@ -5867,7 +6095,7 @@ fn preview_reduced_motion(ui: &mut egui::Ui, state: &AppState, t: &theme::Palett
     };
     let travel = (rect.width() - 8.0).max(1.0);
     let x = rect.left() + 2.0 + (phase.sin() * 0.5 + 0.5) * travel;
-    ui.painter().rect_filled(
+    components::painter(ui).rect_filled(
         egui::Rect::from_min_size(
             egui::pos2(x, rect.top() + 3.0),
             egui::vec2(6.0, rect.height() - 6.0),
@@ -5883,9 +6111,10 @@ fn preview_animations(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         &format!("preview: animations {}", state.motion_level.label()),
         t,
     );
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         crate::loading::spinner_sized(ui, 3.0);
-        ui.label(
+        components::label(
+            ui,
             RichText::new(if motion::enabled(ui.ctx()) {
                 "moving"
             } else {
@@ -5903,12 +6132,14 @@ fn preview_text_scale(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         &format!("preview: text scale {}", state.text_scale.label()),
         t,
     );
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the quick brown fox")
             .size(m::TYPE_READ)
             .color(t.text),
     );
-    ui.label(
+    components::label(
+        ui,
         RichText::new(format!("sample message at {}", state.text_scale.label()))
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -5925,17 +6156,23 @@ fn preview_contrast(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         },
         t,
     );
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("faint").size(m::TYPE_SMALL).color(t.muted));
-        ui.label(RichText::new("muted").size(m::TYPE_SMALL).color(t.muted));
-        ui.label(RichText::new("text").size(m::TYPE_SMALL).color(t.text));
+    components::row(ui, |ui| {
+        components::label(
+            ui,
+            RichText::new("faint").size(m::TYPE_SMALL).color(t.muted),
+        );
+        components::label(
+            ui,
+            RichText::new("muted").size(m::TYPE_SMALL).color(t.muted),
+        );
+        components::label(ui, RichText::new("text").size(m::TYPE_SMALL).color(t.text));
     });
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, _) = components::allocate_exact_size(
+        ui,
         egui::vec2(ui.available_width().min(220.0), 1.0),
         Sense::hover(),
     );
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
+    components::painter(ui).hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
 }
 
 fn preview_density(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
@@ -5955,16 +6192,21 @@ fn preview_density(ui: &mut egui::Ui, state: &AppState, t: &theme::Palette) {
         ("ada", "the build is green"),
         ("grace", "packets are flowing"),
     ] {
-        ui.horizontal(|ui| {
-            ui.set_min_height(row_h);
-            ui.label(RichText::new(author).size(m::TYPE_SMALL).color(t.accent));
-            ui.label(RichText::new(body).size(m::TYPE_SMALL).color(t.text));
+        components::row(ui, |ui| {
+            components::set_min_height(ui, row_h);
+            components::label(
+                ui,
+                RichText::new(author).size(m::TYPE_SMALL).color(t.accent),
+            );
+            components::label(ui, RichText::new(body).size(m::TYPE_SMALL).color(t.text));
         });
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter()
-            .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
-        ui.add_space(padding.min(4.0));
+        let (rect, _) = components::allocate_exact_size(
+            ui,
+            egui::vec2(ui.available_width(), 1.0),
+            Sense::hover(),
+        );
+        components::painter(ui).hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
+        components::space(ui, padding.min(4.0));
     }
 }
 
@@ -5987,10 +6229,11 @@ fn level_rail(
     t: &theme::Palette,
     width: f32,
 ) {
-    ui.vertical(|ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        ui.label(
+    components::column(ui, |ui| {
+        components::set_min_width(ui, width);
+        components::set_max_width(ui, width);
+        components::label(
+            ui,
             RichText::new("detail level (global)")
                 .size(m::SETTINGS_RAIL_HEADING)
                 .strong()
@@ -5998,7 +6241,7 @@ fn level_rail(
         );
         detail_slider(ui, state, actions, t);
 
-        ui.add_space(8.0);
+        components::space(ui, 8.0);
         section_header(ui, "now editing", t);
         let focus = state
             .settings_focus
@@ -6007,7 +6250,8 @@ fn level_rail(
                 tab: state.settings_tab,
                 key: first_setting_key(state.settings_tab),
             });
-        let title = ui.label(
+        let title = components::label(
+            ui,
             RichText::new(focus.key)
                 .size(m::SETTINGS_RAIL_HEADING)
                 .color(t.bright),
@@ -6019,7 +6263,8 @@ fn level_rail(
                 format!("now editing: {}", focus.key),
             )
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new(setting_description(focus.key, state.detail_level))
                 .size(m::SETTINGS_DESC)
                 .color(t.muted),
@@ -6036,8 +6281,8 @@ fn presence_buttons(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 6.0);
         for status in [
             PresenceStatus::Online,
             PresenceStatus::Away,
@@ -6115,10 +6360,11 @@ fn notifications_rows(
 ) {
     settings_label(ui, "desktop notifications", Some("simple"), t);
     let mut desktop = state.notification_settings.desktop;
-    if ui.checkbox(&mut desktop, "desktop notifications").changed() {
+    if components::checkbox(ui, &mut desktop, "desktop notifications").changed() {
         actions.push(Action::SetDesktopNotifications(desktop));
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("show desktop popups for new messages")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -6127,10 +6373,11 @@ fn notifications_rows(
 
     settings_label(ui, "do not disturb", Some("simple"), t);
     let mut dnd = state.notification_settings.dnd;
-    if ui.checkbox(&mut dnd, "do not disturb").changed() {
+    if components::checkbox(ui, &mut dnd, "do not disturb").changed() {
         actions.push(Action::SetDoNotDisturb(dnd));
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("dnd and quiet hours suppress in-app alerts as well as desktop popups")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -6143,16 +6390,18 @@ fn notifications_rows(
         Some(detail_tag(DetailItem::QuietHours)),
         t,
     );
-    ui.horizontal(|ui| {
-        let start = ui.add(
-            egui::TextEdit::singleline(&mut state.quiet_start)
+    components::row(ui, |ui| {
+        let start = components::add(
+            ui,
+            components::TextField::singleline(&mut state.quiet_start)
                 .frame(field_frame(t))
                 .desired_width(64.0)
                 .hint_text("22:00"),
         );
-        ui.label(RichText::new("to").size(m::TYPE_SMALL).color(t.muted));
-        let end = ui.add(
-            egui::TextEdit::singleline(&mut state.quiet_end)
+        components::label(ui, RichText::new("to").size(m::TYPE_SMALL).color(t.muted));
+        let end = components::add(
+            ui,
+            components::TextField::singleline(&mut state.quiet_end)
                 .frame(field_frame(t))
                 .desired_width(64.0)
                 .hint_text("07:00"),
@@ -6163,7 +6412,8 @@ fn notifications_rows(
             ));
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the window repeats daily")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -6208,11 +6458,10 @@ fn role_colour_choices(t: &theme::Palette) -> [(&'static str, u32); 8] {
 
 /// A small square colour swatch, 8 by 8 at the list and 14 by 14 when pickable.
 fn role_swatch(ui: &mut egui::Ui, colour: u32, size: f32, t: &theme::Palette) -> egui::Rect {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, role_colour(colour, t));
+    let (rect, _) = components::allocate_exact_size(ui, egui::vec2(size, size), Sense::hover());
+    components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, role_colour(colour, t));
     if colour == 0 {
-        ui.painter().rect_stroke(
+        components::painter(ui).rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
             Stroke::new(1.0, t.border),
@@ -6272,9 +6521,8 @@ fn role_action_paint(
     t: &theme::Palette,
 ) -> egui::Response {
     let font = FontId::monospace(m::TYPE_SMALL);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let galley =
+        components::painter(ui).layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let padding = egui::vec2(5.0, 2.0);
     let icon_space = if icon.is_some() { 14.0 + 5.0 } else { 0.0 };
     let sense = if enabled {
@@ -6282,7 +6530,8 @@ fn role_action_paint(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, response) = components::allocate_exact_size(
+        ui,
         galley.size() + 2.0 * padding + egui::vec2(icon_space, 0.0),
         sense,
     );
@@ -6292,7 +6541,7 @@ fn role_action_paint(
             .stroke(Stroke::new(1.0, t.border))
             .inner_margin(egui::Margin::symmetric(6, 3))
             .show(ui, |ui| {
-                ui.label(RichText::new(reason).size(m::TYPE_MICRO).color(t.text));
+                components::label(ui, RichText::new(reason).size(m::TYPE_MICRO).color(t.text));
             });
     });
     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -6319,7 +6568,7 @@ fn role_action_paint(
                 t.bright,
             )
         };
-        let painter = ui.painter();
+        let painter = components::painter(ui);
         painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
         if let Some(icon) = icon {
             let icon_rect = egui::Rect::from_center_size(
@@ -6352,7 +6601,8 @@ fn permission_toggle(
     t: &theme::Palette,
 ) -> egui::Response {
     let height = preferences::row_height(ui.ctx()).max(m::INTERACT_H);
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, response) = components::allocate_exact_size(
+        ui,
         egui::vec2(ui.available_width(), height),
         if enabled {
             Sense::click()
@@ -6381,8 +6631,7 @@ fn permission_toggle(
             motion::state_time(ui.ctx()),
         );
         let fill = motion::blend(Color32::TRANSPARENT, t.hover, hover);
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
         let mark = if on { "[x]" } else { "[ ]" };
         let colour = if !enabled {
             t.muted
@@ -6391,7 +6640,7 @@ fn permission_toggle(
         } else {
             t.text
         };
-        ui.painter().text(
+        components::painter(ui).text(
             rect.left_center() + egui::vec2(0.0, 0.0),
             Align2::LEFT_CENTER,
             format!("{mark} {}", row.label),
@@ -6399,7 +6648,7 @@ fn permission_toggle(
             colour,
         );
         if !enabled {
-            ui.painter().text(
+            components::painter(ui).text(
                 rect.right_center(),
                 Align2::RIGHT_CENTER,
                 "unavailable",
@@ -6424,7 +6673,8 @@ fn override_tri(
     reason: &str,
     t: &theme::Palette,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, response) = components::allocate_exact_size(
+        ui,
         egui::vec2(m::INTERACT_W, m::INTERACT_H),
         if enabled {
             Sense::click()
@@ -6455,15 +6705,14 @@ fn override_tri(
         } else {
             motion::blend(Color32::TRANSPARENT, t.hover, hover)
         };
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
-        ui.painter().rect_stroke(
+        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        components::painter(ui).rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
             Stroke::new(1.0, if selected { t.accent } else { t.border }),
             egui::StrokeKind::Inside,
         );
-        ui.painter().text(
+        components::painter(ui).text(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
@@ -6529,7 +6778,8 @@ fn roles_tab(
     t: &theme::Palette,
 ) {
     let Some(guild_id) = state.selected_guild else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("select a commune before editing roles")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -6537,19 +6787,20 @@ fn roles_tab(
         return;
     };
     if let Some(note) = state.roles.note.clone() {
-        ui.label(RichText::new(note).size(m::TYPE_SMALL).color(t.yellow));
-        ui.add_space(4.0);
+        components::label(ui, RichText::new(note).size(m::TYPE_SMALL).color(t.yellow));
+        components::space(ui, 4.0);
     }
     if state.roles.loading {
-        ui.horizontal(|ui| {
+        components::row(ui, |ui| {
             crate::loading::spinner(ui);
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("reading the commune log for roles and the audit trail")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         });
-        ui.add_space(8.0);
+        components::space(ui, 8.0);
     }
 
     let actor = state.identity;
@@ -6561,12 +6812,13 @@ fn roles_tab(
     // a write an older daemon would refuse as an unknown op.
     let writable = state.can_write_roles();
     if !writable {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("read-only: this build cannot save role changes here")
                 .size(m::TYPE_SMALL)
                 .color(t.yellow),
         );
-        ui.add_space(4.0);
+        components::space(ui, 4.0);
     }
     let everyone_id = everyone_role_id(guild_id);
 
@@ -6594,7 +6846,8 @@ fn roles_tab(
             .unwrap_or_default();
     }
     if roles.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("-- no roles beyond @everyone --")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -6604,38 +6857,39 @@ fn roles_tab(
         let selected = state.roles.selected_role == Some(role.id);
         let manageable = state.can_manage_role_id(guild_id, role);
         let summary = permission_summary(role.permissions);
-        let response = ui
-            .horizontal(|ui| {
-                ui.set_min_height(preferences::row_height(ui.ctx()));
-                ui.spacing_mut().item_spacing.x = 6.0;
-                role_swatch(ui, role.colour, 8.0, t);
-                let button = egui::Button::new(
-                    RichText::new(elide(&role.name, 22))
-                        .size(m::SETTINGS_NAME)
-                        .color(if selected { t.bright } else { t.text }),
-                )
-                .frame(false);
-                let response = ui.add(button);
-                // The visible label may be elided for a long name;
-                // assistive technology still gets the whole name.
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, role.name.clone())
-                });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(elide(&summary, 26))
-                            .size(m::SETTINGS_DESC)
-                            .color(t.muted),
-                    );
-                    ui.label(
-                        RichText::new(format!("p{:03}", role.position))
-                            .size(m::SETTINGS_METADATA)
-                            .color(t.muted),
-                    );
-                });
-                response
-            })
-            .inner;
+        let response = components::row(ui, |ui| {
+            components::set_min_height(ui, preferences::row_height(ui.ctx()));
+            components::row_gap(ui, 6.0);
+            role_swatch(ui, role.colour, 8.0, t);
+            let button = components::Button::new(
+                RichText::new(elide(&role.name, 22))
+                    .size(m::SETTINGS_NAME)
+                    .color(if selected { t.bright } else { t.text }),
+            )
+            .frame(false);
+            let response = components::add(ui, button);
+            // The visible label may be elided for a long name;
+            // assistive technology still gets the whole name.
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, role.name.clone())
+            });
+            components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+                components::label(
+                    ui,
+                    RichText::new(elide(&summary, 26))
+                        .size(m::SETTINGS_DESC)
+                        .color(t.muted),
+                );
+                components::label(
+                    ui,
+                    RichText::new(format!("p{:03}", role.position))
+                        .size(m::SETTINGS_METADATA)
+                        .color(t.muted),
+                );
+            });
+            response
+        })
+        .inner;
         let response = tooltip(
             response,
             &format!(
@@ -6664,34 +6918,36 @@ fn roles_tab(
     // founder. Its position is zero by definition.
     let everyone = state.roles.everyone(guild_id);
     let everyone_selected = state.roles.selected_role == Some(everyone_id);
-    let everyone_response = ui
-        .horizontal(|ui| {
-            ui.set_min_height(preferences::row_height(ui.ctx()));
-            ui.spacing_mut().item_spacing.x = 6.0;
-            role_swatch(ui, everyone.colour, 8.0, t);
-            let response = ui.add(
-                egui::Button::new(
-                    RichText::new("@everyone")
-                        .size(m::SETTINGS_NAME)
-                        .color(if everyone_selected { t.bright } else { t.text }),
-                )
-                .frame(false),
+    let everyone_response = components::row(ui, |ui| {
+        components::set_min_height(ui, preferences::row_height(ui.ctx()));
+        components::row_gap(ui, 6.0);
+        role_swatch(ui, everyone.colour, 8.0, t);
+        let response = components::add(
+            ui,
+            components::Button::new(
+                RichText::new("@everyone")
+                    .size(m::SETTINGS_NAME)
+                    .color(if everyone_selected { t.bright } else { t.text }),
+            )
+            .frame(false),
+        );
+        components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+            components::label(
+                ui,
+                RichText::new(permission_summary(everyone.permissions))
+                    .size(m::SETTINGS_DESC)
+                    .color(t.muted),
             );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(permission_summary(everyone.permissions))
-                        .size(m::SETTINGS_DESC)
-                        .color(t.muted),
-                );
-                ui.label(
-                    RichText::new("p000")
-                        .size(m::SETTINGS_METADATA)
-                        .color(t.muted),
-                );
-            });
-            response
-        })
-        .inner;
+            components::label(
+                ui,
+                RichText::new("p000")
+                    .size(m::SETTINGS_METADATA)
+                    .color(t.muted),
+            );
+        });
+        response
+    })
+    .inner;
     let everyone_response = tooltip(
         everyone_response,
         "@everyone: the implicit base role every member holds; it cannot be deleted or assigned",
@@ -6706,7 +6962,7 @@ fn roles_tab(
     row_divider(ui, t);
 
     // 2. create ----------------------------------------------------------
-    ui.add_space(m::SETTINGS_HEADING_GAP);
+    components::space(ui, m::SETTINGS_HEADING_GAP);
     settings_label(ui, "new role", Some("manage roles"), t);
     let next_position = roles
         .iter()
@@ -6744,11 +7000,12 @@ fn roles_tab(
     } else {
         None
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_enabled(
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 6.0);
+        components::add_enabled(
+            ui,
             can_create,
-            egui::TextEdit::singleline(&mut state.roles.draft_name)
+            components::TextField::singleline(&mut state.roles.draft_name)
                 .frame(field_frame(t))
                 .desired_width(180.0)
                 .hint_text("role name"),
@@ -6806,7 +7063,7 @@ fn roles_tab(
     });
 
     // 3. selected role editor --------------------------------------------
-    ui.add_space(m::SETTINGS_HEADING_GAP);
+    components::space(ui, m::SETTINGS_HEADING_GAP);
     let selected = state.roles.selected_role.and_then(|role_id| {
         if role_id == everyone_id {
             Some(everyone.clone())
@@ -6815,7 +7072,8 @@ fn roles_tab(
         }
     });
     let Some(role) = selected else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("select a role above to edit its name, colour and permissions")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -6826,7 +7084,8 @@ fn roles_tab(
     let manageable = state.can_manage_role_id(guild_id, &role);
     let editable = writable && manageable;
     section_header(ui, &format!("selected role · {}", role.name), t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new(format!(
             "position {:03} · {} · id {}{}",
             role.position,
@@ -6841,11 +7100,11 @@ fn roles_tab(
         .size(m::SETTINGS_METADATA)
         .color(t.muted),
     );
-    ui.add_space(m::SETTINGS_NAME_DESC_GAP);
+    components::space(ui, m::SETTINGS_NAME_DESC_GAP);
 
     // Rename.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 6.0);
         let reason = if !writable {
             ROLE_WRITE_MISSING
         } else if manageable {
@@ -6853,9 +7112,10 @@ fn roles_tab(
         } else {
             "requires MANAGE_ROLES and a role ranked strictly below yours"
         };
-        ui.add_enabled(
+        components::add_enabled(
+            ui,
             editable,
-            egui::TextEdit::singleline(&mut state.roles.rename_to)
+            components::TextField::singleline(&mut state.roles.rename_to)
                 .frame(field_frame(t))
                 .desired_width(180.0)
                 .hint_text("role name"),
@@ -6889,9 +7149,10 @@ fn roles_tab(
     });
 
     // Recolour.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
+        components::label(
+            ui,
             RichText::new("colour")
                 .size(m::SETTINGS_DESC)
                 .color(t.muted),
@@ -6922,8 +7183,8 @@ fn roles_tab(
 
     // Reorder, delete. `@everyone` has no delete and no move: its position is
     // the hierarchy floor.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 6.0);
         let is_everyone = role.id == everyone_id;
         let can_move = editable && !is_everyone;
         let up = role_action_icon(
@@ -7013,7 +7274,7 @@ fn roles_tab(
     });
 
     // Permission bits, grouped, with reserved and unmanageable rows disabled.
-    ui.add_space(m::SETTINGS_HEADING_GAP);
+    components::space(ui, m::SETTINGS_HEADING_GAP);
     for group in PermissionGroup::ALL {
         let rows: Vec<&crate::state::PermissionRow> = PERMISSION_ROWS
             .iter()
@@ -7047,7 +7308,7 @@ fn roles_tab(
         }
         row_divider(ui, t);
     }
-    ui.label(
+    components::label(ui,
         RichText::new(
             "reserved bits exist and are written correctly, but no write path checks them yet; the editor says so instead of offering a switch that does nothing.",
         )
@@ -7056,10 +7317,11 @@ fn roles_tab(
     );
 
     // 4. channel overrides ------------------------------------------------
-    ui.add_space(m::SETTINGS_HEADING_GAP);
+    components::space(ui, m::SETTINGS_HEADING_GAP);
     section_header(ui, "channel overrides", t);
     if state.channels.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("-- no channels to override --")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -7089,7 +7351,8 @@ fn roles_tab(
                 .find(|known| known.id == channel_id)
                 .map(|known| known.name.clone())
                 .unwrap_or_else(|| short_id(&channel_id.to_string()));
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(format!(
                     "target · #{} · choose a channel, then the role selected above",
                     channel_name
@@ -7097,8 +7360,8 @@ fn roles_tab(
                 .size(m::SETTINGS_DESC)
                 .color(t.muted),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 4.0);
                 for channel in state
                     .channels
                     .iter()
@@ -7118,9 +7381,10 @@ fn roles_tab(
                     }
                 }
             });
-            ui.add_space(4.0);
+            components::space(ui, 4.0);
             // The role named above is the one the matrix edits.
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(format!("role · {}", role.name))
                     .size(m::SETTINGS_DESC)
                     .color(role_colour(role.colour, t)),
@@ -7148,15 +7412,16 @@ fn roles_tab(
                 } else {
                     format!("{} · allow, deny or clear", row.name)
                 };
-                ui.horizontal(|ui| {
-                    ui.set_min_height(preferences::row_height(ui.ctx()));
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(
+                components::row(ui, |ui| {
+                    components::set_min_height(ui, preferences::row_height(ui.ctx()));
+                    components::row_gap(ui, 4.0);
+                    components::label(
+                        ui,
                         RichText::new(elide(row.label, 24))
                             .size(m::SETTINGS_DESC)
                             .color(if enabled { t.text } else { t.muted }),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                         let neutral = override_tri(
                             ui,
                             "-",
@@ -7220,7 +7485,7 @@ fn roles_tab(
                     });
                 });
             }
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "deny wins within a level; the channel level runs after the category level, so a channel allow can re-allow a category deny.",
                 )
@@ -7244,7 +7509,8 @@ fn role_picker_swatch(
     enabled: bool,
     t: &theme::Palette,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, response) = components::allocate_exact_size(
+        ui,
         egui::vec2(m::INTERACT_W, m::INTERACT_H),
         if enabled {
             Sense::click()
@@ -7264,9 +7530,12 @@ fn role_picker_swatch(
     });
     if ui.is_rect_visible(rect) {
         let inner = rect.shrink(2.0);
-        ui.painter()
-            .rect_filled(inner, egui::CornerRadius::ZERO, role_colour(colour, t));
-        ui.painter().rect_stroke(
+        components::painter(ui).rect_filled(
+            inner,
+            egui::CornerRadius::ZERO,
+            role_colour(colour, t),
+        );
+        components::painter(ui).rect_stroke(
             rect,
             egui::CornerRadius::ZERO,
             Stroke::new(
@@ -7290,15 +7559,17 @@ fn role_picker_swatch(
 
 /// The read-only audit list. No row has an action, by design.
 fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme::Palette) {
-    ui.add_space(m::SETTINGS_HEADING_GAP);
+    components::space(ui, m::SETTINGS_HEADING_GAP);
     section_header(ui, "audit", t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new("role and moderation events from the commune log, newest first. read-only.")
             .size(m::SETTINGS_DESC)
             .color(t.muted),
     );
     if state.roles.audit.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("-- no role or moderation events --")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -7307,9 +7578,10 @@ fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme
     }
     for entry in state.roles.audit.iter().rev().take(40) {
         let (target, summary) = state.audit_line(guild_id, entry);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 6.0);
+            components::label(
+                ui,
                 RichText::new(format!(
                     "{} {}",
                     format_date(entry.at),
@@ -7318,23 +7590,27 @@ fn roles_audit(ui: &mut egui::Ui, state: &AppState, guild_id: GuildId, t: &theme
                 .size(m::SETTINGS_METADATA)
                 .color(t.muted),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(elide(&state.display_name(entry.actor), 18))
                     .size(m::SETTINGS_RAIL_LABEL)
                     .color(t.muted),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("->")
                     .size(m::SETTINGS_METADATA)
                     .color(t.border),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(elide(&target, 22))
                     .size(m::SETTINGS_RAIL_LABEL)
                     .color(t.text),
             );
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new(elide(&summary, 72))
                 .size(m::SETTINGS_DESC)
                 .color(t.muted),
@@ -7351,24 +7627,26 @@ fn settings_list(
     width: f32,
     columns: usize,
 ) {
-    ui.vertical(|ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        ui.spacing_mut().item_spacing.y = m::SETTINGS_NAME_DESC_GAP;
+    components::column(ui, |ui| {
+        components::set_min_width(ui, width);
+        components::set_max_width(ui, width);
+        components::column_gap(ui, m::SETTINGS_NAME_DESC_GAP);
         clear_settings_row_spans(ui);
-        ui.label(
+        components::label(
+            ui,
             RichText::new(state.settings_tab.label())
                 .size(m::SETTINGS_PAGE_HEADING)
                 .strong()
                 .color(t.bright),
         );
         let description = settings_description(state.settings_tab);
-        ui.label(
+        components::label(
+            ui,
             RichText::new(description)
                 .size(m::SETTINGS_DESC)
                 .color(t.muted),
         );
-        ui.add_space(m::SETTINGS_HEADING_GAP);
+        components::space(ui, m::SETTINGS_HEADING_GAP);
 
         let groups = settings_groups(state.settings_tab);
         let buckets = partition_groups(&groups, columns);
@@ -7377,8 +7655,8 @@ fn settings_list(
                 (groups[index].draw)(ui, state, actions, t);
             }
         } else {
-            ui.spacing_mut().item_spacing.x = m::SETTINGS_COLUMN_GAP;
-            ui.columns(buckets.len(), |cols| {
+            components::row_gap(ui, m::SETTINGS_COLUMN_GAP);
+            components::columns(ui, buckets.len(), |cols| {
                 for (col, bucket) in cols.iter_mut().zip(buckets.iter()) {
                     for &index in bucket {
                         (groups[index].draw)(col, state, actions, t);
@@ -7496,7 +7774,7 @@ fn profile_identity_group(
     t: &theme::Palette,
 ) {
     settings_label(ui, "avatar", Some(detail_tag(DetailItem::Avatar)), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
         avatar_tile(
             ui,
@@ -7506,7 +7784,7 @@ fn profile_identity_group(
             state.avatar_image(author),
             t,
         );
-        ui.add_space(6.0);
+        components::space(ui, 6.0);
         if icon_button(ui, Icon::Add, "pick image", "Choose an avatar image", t).clicked() {
             actions.push(Action::PickAvatar);
         }
@@ -7523,7 +7801,8 @@ fn profile_identity_group(
         {
             actions.push(Action::ClearAvatar { guild_id });
         }
-        ui.label(
+        components::label(
+            ui,
             RichText::new(if state.avatar_image(author).is_some() {
                 "image avatar"
             } else {
@@ -7541,9 +7820,10 @@ fn profile_identity_group(
         Some(detail_tag(DetailItem::Identity)),
         t,
     );
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.dialog_input)
+    components::row(ui, |ui| {
+        components::add(
+            ui,
+            components::TextField::singleline(&mut state.dialog_input)
                 .frame(field_frame(t))
                 .desired_width(260.0)
                 .hint_text("enter a display name"),
@@ -7560,7 +7840,8 @@ fn profile_identity_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("shown instead of your key")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -7573,8 +7854,9 @@ fn profile_identity_group(
         .as_ref()
         .map(|profile| profile.about.clone())
         .unwrap_or_default();
-    ui.add(
-        egui::Label::new(
+    components::add(
+        ui,
+        components::Label::new(
             RichText::new(if bio.trim().is_empty() {
                 "(no about set)".to_string()
             } else {
@@ -7593,7 +7875,7 @@ fn profile_identity_group(
             author: me,
         });
     }
-    ui.label(
+    components::label(ui,
         RichText::new(format!(
             "{MAX_PROFILE_ABOUT_BYTES} bytes, up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes"
         ))
@@ -7620,8 +7902,9 @@ fn profile_presence_group(
         row_divider(ui, t);
     }
 
-    ui.add_space(4.0);
-    ui.label(
+    components::space(ui, 4.0);
+    components::label(
+        ui,
         RichText::new("display name and bio are shown instead of your key.")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -7652,7 +7935,8 @@ fn privacy_messages_group(
         settings.allow_non_friend_dms = !on;
         actions.push(Action::SetSocialSettings(settings));
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new(if on {
             "on: anyone who shares a commune may open a direct message with you"
         } else {
@@ -7692,8 +7976,8 @@ fn privacy_reach_group(
 ) {
     section_header(ui, "requests and presence", t);
     settings_label(ui, "friend requests", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for choice in RequestPolicy::ALL {
             if option_button(
                 ui,
@@ -7710,7 +7994,8 @@ fn privacy_reach_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("who may send you a request")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -7718,8 +8003,8 @@ fn privacy_reach_group(
     row_divider(ui, t);
 
     settings_label(ui, "presence visibility", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for choice in PresencePolicy::ALL {
             if option_button(
                 ui,
@@ -7736,7 +8021,8 @@ fn privacy_reach_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("who can see whether you are around")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -7769,7 +8055,8 @@ fn privacy_data_group(
     {
         actions.push(Action::SetStreamerMode(!streamer));
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("hides invite addresses, codes and your id while sharing")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -7793,9 +8080,10 @@ fn privacy_friends_group(
     t: &theme::Palette,
 ) {
     section_header(ui, "friends", t);
-    ui.add_space(4.0);
+    components::space(ui, 4.0);
     if state.friends.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("no friends yet. requests and accepted friendships appear here.")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -7810,9 +8098,10 @@ fn privacy_friends_group(
     };
     for entry in state.friends.clone() {
         let name = state.display_name(entry.author);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).size(m::TYPE_LABEL).color(t.text));
-            ui.label(
+        components::row(ui, |ui| {
+            components::label(ui, RichText::new(name).size(m::TYPE_LABEL).color(t.text));
+            components::label(
+                ui,
                 RichText::new(entry.state.label())
                     .size(m::TYPE_MICRO)
                     .color(match entry.state {
@@ -7823,8 +8112,8 @@ fn privacy_friends_group(
                     }),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             let can_event = selected.is_some() && shared_member(entry.author);
             let reason = if can_event {
                 "write this relationship to the selected commune"
@@ -7940,13 +8229,15 @@ fn privacy_friends_group(
         }
     }
     if selected.is_none() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("select a commune first; a request must travel through one you share")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
     } else if candidates.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("every current member is already a friend, request or block")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -7954,8 +8245,8 @@ fn privacy_friends_group(
     } else {
         for author in candidates {
             let name = state.display_name(author);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(name).size(m::TYPE_LABEL).color(t.text));
+            components::row(ui, |ui| {
+                components::label(ui, RichText::new(name).size(m::TYPE_LABEL).color(t.text));
                 if option_button(ui, "add friend", "send a friend request", true, t).clicked()
                     && let Some(guild_id) = selected
                 {
@@ -7993,7 +8284,8 @@ fn commune_lifecycle_group(
         state.commune_action = Some(guild_id);
         state.dialog = Dialog::LeaveGuild;
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("leaving keeps the local history; rejoin with an invite")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8013,7 +8305,8 @@ fn commune_lifecycle_group(
             state.commune_action = Some(guild_id);
             state.dialog = Dialog::DeleteGuild;
         }
-        ui.label(
+        components::label(
+            ui,
             RichText::new(format!(
                 "removes this device's copy of {name} and its history; other members keep theirs"
             ))
@@ -8062,8 +8355,8 @@ fn appearance_look_group(
     row_divider(ui, t);
 
     settings_label(ui, "animations", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for level in ovvc_frontend::MotionLevel::ALL {
             if option_button(
                 ui,
@@ -8078,7 +8371,8 @@ fn appearance_look_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("minimal stops transitions and the loader; ridiculous exaggerates them")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8097,7 +8391,8 @@ fn appearance_layout_group(
         state.wizard_step = Some(WizardStep::Identity);
         state.screen = ScreenView::Chat;
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("runs the first-run steps again without deleting any commune or message.")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8112,7 +8407,7 @@ fn appearance_layout_group(
             t,
         );
         let mut members = state.show_members;
-        if ui.checkbox(&mut members, "open").changed() {
+        if components::checkbox(ui, &mut members, "open").changed() {
             state.show_members = members;
         }
         row_divider(ui, t);
@@ -8169,8 +8464,8 @@ fn accessibility_live_group(
     t: &theme::Palette,
 ) {
     settings_label(ui, "text scale", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for scale in ovvc_frontend::TextScale::ALL {
             if option_button(
                 ui,
@@ -8185,7 +8480,8 @@ fn accessibility_live_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("scales the whole window; type, rows and scroll areas grow together")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8194,13 +8490,15 @@ fn accessibility_live_group(
 
     settings_label(ui, "increased contrast", Some("simple"), t);
     let contrast = state.increased_contrast;
-    let contrast_toggle = ui
-        .add(egui::Button::new(
+    let contrast_toggle = components::add(
+        ui,
+        components::Button::new(
             RichText::new(if contrast { "[ on ]" } else { "[ off ]" })
                 .size(m::TYPE_SMALL)
                 .color(if contrast { t.accent } else { t.muted }),
-        ))
-        .on_hover_text("Raise faint text and borders for lower-vision readers");
+        ),
+    )
+    .on_hover_text("Raise faint text and borders for lower-vision readers");
     contrast_toggle.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, "toggle increased contrast")
     });
@@ -8209,7 +8507,8 @@ fn accessibility_live_group(
         actions.push(Action::SetIncreasedContrast(!contrast));
         ui.ctx().request_repaint();
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("lifts faint text toward muted and strengthens the hairline border")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8217,8 +8516,8 @@ fn accessibility_live_group(
     row_divider(ui, t);
 
     settings_label(ui, "density", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for choice in ovvc_frontend::Density::ALL {
             if option_button(
                 ui,
@@ -8233,7 +8532,8 @@ fn accessibility_live_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new(
             "row heights 24 / 28 / 32 and padding 6 / 8 / 12; never below the 24px floor",
         )
@@ -8244,13 +8544,15 @@ fn accessibility_live_group(
 
     settings_label(ui, "reduced motion", Some("simple"), t);
     let on = state.reduced_motion;
-    let reduced_toggle = ui
-        .add(egui::Button::new(
+    let reduced_toggle = components::add(
+        ui,
+        components::Button::new(
             RichText::new(if on { "[ on ]" } else { "[ off ]" })
                 .size(m::TYPE_SMALL)
                 .color(if on { t.accent } else { t.muted }),
-        ))
-        .on_hover_text("Stop the loader and remove non-essential transitions");
+        ),
+    )
+    .on_hover_text("Stop the loader and remove non-essential transitions");
     reduced_toggle.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, "toggle reduced motion")
     });
@@ -8259,7 +8561,8 @@ fn accessibility_live_group(
         actions.push(Action::SetReducedMotion(!on));
         ui.ctx().request_repaint();
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("stops the loader and disables state transitions")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8305,7 +8608,7 @@ fn voice_audio_group(
     section_header(ui, "audio", t);
 
     settings_label(ui, "input device", Some("simple"), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         let current = current_audio_device(&state.capture_device);
         if let Some(chosen) = audio_device_picker(
             ui,
@@ -8322,7 +8625,8 @@ fn voice_audio_group(
             });
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the microphone this window opens")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8330,7 +8634,7 @@ fn voice_audio_group(
     row_divider(ui, t);
 
     settings_label(ui, "output device", Some("simple"), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         let current = current_audio_device(&state.playback_device);
         if let Some(chosen) = audio_device_picker(
             ui,
@@ -8347,7 +8651,8 @@ fn voice_audio_group(
             });
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the speaker this window opens")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8355,14 +8660,15 @@ fn voice_audio_group(
     row_divider(ui, t);
 
     settings_label(ui, "output volume", Some("simple"), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         let current = state.voice.output_volume_percent.min(200);
         if option_button(ui, "[ - ]", "decrease output volume", false, t).clicked() && current > 0 {
             let next = current.saturating_sub(10);
             state.voice.output_volume_percent = next;
             actions.push(Action::SetOutputVolume(next));
         }
-        ui.label(
+        components::label(
+            ui,
             RichText::new(format!("{current}%"))
                 .size(m::TYPE_SMALL)
                 .color(t.text),
@@ -8374,7 +8680,8 @@ fn voice_audio_group(
             actions.push(Action::SetOutputVolume(next));
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("speaker volume for the whole call")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8383,7 +8690,8 @@ fn voice_audio_group(
 
     settings_label(ui, "per-user volume", Some("simple"), t);
     settings_value(ui, "right-click a member in the call", t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new("sets one member's gain without changing the rest")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8391,8 +8699,8 @@ fn voice_audio_group(
     row_divider(ui, t);
 
     settings_label(ui, "input mode", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for (mode, label) in [
             (ovvc_ipc::VoiceInputMode::OpenMicrophone, "open"),
             (ovvc_ipc::VoiceInputMode::PushToTalk, "ptt F8"),
@@ -8409,7 +8717,8 @@ fn voice_audio_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("open; F8 ptt; voice activity")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8417,7 +8726,7 @@ fn voice_audio_group(
     row_divider(ui, t);
 
     settings_label(ui, "input sensitivity", Some("simple"), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         let current = state.voice.input.sensitivity_percent.min(100);
         if option_button(ui, "[ - ]", "lower input sensitivity", false, t).clicked() && current > 0
         {
@@ -8427,7 +8736,8 @@ fn voice_audio_group(
             };
             actions.push(Action::SetVoiceInput(settings));
         }
-        ui.label(
+        components::label(
+            ui,
             RichText::new(format!("{:.0} dB", -20.0 - 0.4 * f32::from(current)))
                 .size(m::TYPE_SMALL)
                 .color(t.text),
@@ -8442,7 +8752,8 @@ fn voice_audio_group(
             actions.push(Action::SetVoiceInput(settings));
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("threshold for the voice-activity gate")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8450,8 +8761,8 @@ fn voice_audio_group(
     row_divider(ui, t);
 
     settings_label(ui, "audio processing", Some("simple"), t);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         let gate = state.voice.input.noise_gate;
         if option_button(
             ui,
@@ -8553,7 +8864,8 @@ fn voice_audio_group(
             actions.push(Action::SetVoiceInput(settings));
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("hold F9 to mute; priority lowers others while you speak")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8564,7 +8876,8 @@ fn voice_audio_group(
     if let Some(audio) = &state.voice.audio {
         microphone_meter(ui, audio, t);
     } else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("join a call to see the live input level")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -8590,7 +8903,8 @@ fn voice_audio_group(
         {
             actions.push(Action::SetMicTest(!on));
         }
-        ui.label(
+        components::label(
+            ui,
             RichText::new(if on {
                 "playing your microphone back; nothing is sent while it runs"
             } else {
@@ -8600,7 +8914,8 @@ fn voice_audio_group(
             .color(t.muted),
         );
     } else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("join a call to run a microphone test")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -8618,8 +8933,8 @@ fn voice_camera_group(
     section_header(ui, "camera", t);
     if let Some(options) = state.video_options.clone() {
         settings_label(ui, "camera device", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for index in 0..4u32 {
                 let selected = options.camera_index == index;
                 let response = option_button(
@@ -8636,7 +8951,8 @@ fn voice_camera_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("asks the camera for this mode; the driver may clamp it")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8644,8 +8960,8 @@ fn voice_camera_group(
         row_divider(ui, t);
 
         settings_label(ui, "camera resolution", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for (width, height, label) in [
                 (640u32, 480u32, "480p"),
                 (1280, 720, "720p"),
@@ -8667,7 +8983,8 @@ fn voice_camera_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("even sizes; the camera reports what it chose")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8675,8 +8992,8 @@ fn voice_camera_group(
         row_divider(ui, t);
 
         settings_label(ui, "camera frame rate", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for fps in [15u32, 30, 60] {
                 let selected = options.camera_fps == fps;
                 let response = option_button(
@@ -8693,7 +9010,8 @@ fn voice_camera_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("a live camera restarts when its mode changes")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8709,7 +9027,8 @@ fn voice_camera_group(
                 video_preview(ui, &texture, t);
             }
         } else {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("preview appears while your camera is on")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -8717,14 +9036,16 @@ fn voice_camera_group(
         }
         row_divider(ui, t);
     } else if state.supports_capability(ovvc_ipc::CAP_VIDEO_OPTIONS) {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("loading camera settings…")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
         row_divider(ui, t);
     } else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("this build does not expose camera settings")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -8742,8 +9063,8 @@ fn voice_screen_group(
     section_header(ui, "screen share", t);
     if let Some(options) = state.video_options.clone() {
         settings_label(ui, "screen resolution", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for (width, height, label) in [
                 (1280u32, 720u32, "720p"),
                 (1920, 1080, "1080p"),
@@ -8765,7 +9086,8 @@ fn voice_screen_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("fits the source and keeps its shape")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8773,8 +9095,8 @@ fn voice_screen_group(
         row_divider(ui, t);
 
         settings_label(ui, "screen frame rate", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for fps in [5u32, 10, 15, 30] {
                 let selected = options.screen_fps == fps;
                 let response = option_button(
@@ -8791,7 +9113,8 @@ fn voice_screen_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("lower rates use less CPU and bandwidth")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8818,8 +9141,8 @@ fn voice_screen_group(
         row_divider(ui, t);
 
         settings_label(ui, "video quality", Some("simple"), t);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
             for (label, crf) in [("sharp", 28u8), ("balanced", 35), ("light", 42)] {
                 let selected = options.screen_quality == crf;
                 let response =
@@ -8831,7 +9154,8 @@ fn voice_screen_group(
                 }
             }
         });
-        ui.label(
+        components::label(
+            ui,
             RichText::new("shared by both encoders")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
@@ -8858,7 +9182,8 @@ fn voice_screen_group(
                     options.screen_audio = !audio_on;
                 });
             }
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("mixes the desktop monitor into your microphone")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
@@ -8886,20 +9211,23 @@ fn voice_screen_group(
                 }
             }
         } else {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("preview appears while you share")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         }
     } else if state.supports_capability(ovvc_ipc::CAP_VIDEO_OPTIONS) {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("loading screen-share settings…")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
         );
     } else {
-        ui.label(
+        components::label(
+            ui,
             RichText::new("this build does not expose screen-share settings")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -8907,8 +9235,9 @@ fn voice_screen_group(
     }
     row_divider(ui, t);
 
-    ui.add_space(4.0);
-    ui.label(
+    components::space(ui, 4.0);
+    components::label(
+        ui,
         RichText::new("applies to the next capture")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -8924,7 +9253,8 @@ fn voice_encoding_group(
     section_header(ui, "encoding", t);
     settings_label(ui, "codec", Some("live"), t);
     settings_value(ui, "vp9 · the wire codec", t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the transport packetises VP9; a hardware encoder must emit VP9")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8954,7 +9284,8 @@ fn voice_encoding_group(
             options.hardware_accel = !on;
         });
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("tries VAAPI or QSV vp9 first, then software libvpx-vp9")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -8967,8 +9298,8 @@ fn voice_encoding_group(
         .as_ref()
         .map(|options| options.bitrate_kbps)
         .unwrap_or(0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 4.0);
         for (kbps, label) in [
             (0u32, "auto"),
             (1000, "1 Mbps"),
@@ -8985,7 +9316,8 @@ fn voice_encoding_group(
             }
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("auto keeps constant quality; a cap helps a weak link")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -9005,7 +9337,8 @@ fn voice_encoding_group(
             }
         });
     settings_value(ui, &encoder, t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new("the encoder that actually ran, including a software fallback")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -9022,13 +9355,14 @@ fn keybinds_live_group(
     t: &theme::Palette,
 ) {
     settings_label(ui, "push-to-talk key", Some("live"), t);
-    ui.horizontal(|ui| {
+    components::row(ui, |ui| {
         settings_value(ui, "F8", t);
         if option_button(ui, "[ open voice ]", "open the voice settings", false, t).clicked() {
             state.settings_tab = SettingsTab::VoiceVideo;
         }
     });
-    ui.label(
+    components::label(
+        ui,
         RichText::new("push-to-talk is toggled in voice; the key is read-only in this build")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -9037,7 +9371,8 @@ fn keybinds_live_group(
 
     settings_label(ui, "push-to-mute key", Some("live"), t);
     settings_value(ui, "F9", t);
-    ui.label(
+    components::label(
+        ui,
         RichText::new("hold it to silence the microphone without changing the mute flag")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -9115,7 +9450,8 @@ fn advanced_links_group(
         state.diagnostics_confirm_shutdown = false;
         state.screen = ScreenView::Diagnostics;
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("error classes and the current alert")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -9135,7 +9471,8 @@ fn advanced_links_group(
     {
         state.screen = ScreenView::NetworkMap;
     }
-    ui.label(
+    components::label(
+        ui,
         RichText::new("swarms and peers across this commune")
             .size(m::TYPE_SMALL)
             .color(t.muted),
@@ -9192,8 +9529,9 @@ fn network_state_group(
     let selected = state.selected_guild;
     let facts = connection_facts(state);
     settings_label(ui, "state", Some("simple"), t);
-    ui.horizontal(|ui| {
-        ui.label(
+    components::row(ui, |ui| {
+        components::label(
+            ui,
             RichText::new(facts.net_label())
                 .size(m::TYPE_SMALL)
                 .color(if facts.online { t.green } else { t.red }),
@@ -9227,7 +9565,7 @@ fn network_state_group(
     row_divider(ui, t);
 
     settings_label(ui, "invite a friend", Some("simple"), t);
-    ui.label(
+    components::label(ui,
         RichText::new(
             "this machine listens on the address above when the commune is online. the invite contains the address your friend dials.",
         )
@@ -9246,7 +9584,7 @@ fn network_state_group(
             state.dialog = Dialog::Invite;
         }
     }
-    ui.label(
+    components::label(ui,
         RichText::new(
             "same network: the local address in the invite is enough. different networks: forward the listen port on the router and set the public invite address below.",
         )
@@ -9255,8 +9593,9 @@ fn network_state_group(
     );
     row_divider(ui, t);
 
-    ui.add_space(4.0);
-    ui.label(
+    components::space(ui, 4.0);
+    components::label(
+        ui,
         RichText::new(
             "a configured relay is used for a circuit; ovvc itself runs no relay service.",
         )
@@ -9274,9 +9613,9 @@ fn network_transport_group(
     t: &theme::Palette,
 ) {
     settings_label(ui, "router mapping", Some("simple"), t);
-    ui.checkbox(&mut state.network_upnp, "UPnP");
-    ui.checkbox(&mut state.network_natpmp, "NAT-PMP");
-    ui.label(
+    components::checkbox(ui, &mut state.network_upnp, "UPnP");
+    components::checkbox(ui, &mut state.network_natpmp, "NAT-PMP");
+    components::label(ui,
         RichText::new(
             "asks this router for an inbound mapping on the next connect; a router refusal is reported, not hidden",
         )
@@ -9286,20 +9625,22 @@ fn network_transport_group(
     row_divider(ui, t);
 
     settings_label(ui, "STUN servers", Some("advanced"), t);
-    ui.add(
-        egui::TextEdit::singleline(&mut state.network_stun)
+    components::add(
+        ui,
+        components::TextField::singleline(&mut state.network_stun)
             .desired_width(ui.available_width().min(320.0))
             .frame(field_frame(t))
             .hint_text("stun.example.org:3478, ..."),
     );
-    ui.label(
+    components::label(ui,
         RichText::new(
             "host:port endpoints used only to classify this NAT; empty sends no classification traffic",
         )
         .size(m::TYPE_SMALL)
         .color(t.muted),
     );
-    ui.label(
+    components::label(
+        ui,
         RichText::new("these transport choices apply on the next connect or reconnect")
             .size(m::TYPE_MICRO)
             .color(t.muted),
@@ -9321,13 +9662,14 @@ fn network_address_group(
             Some(detail_tag(DetailItem::NetworkAddresses)),
             t,
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.network_listen)
+        components::add(
+            ui,
+            components::TextField::singleline(&mut state.network_listen)
                 .desired_width(field_width)
                 .frame(field_frame(t)),
         )
         .labelled_by(label.id);
-        ui.label(
+        components::label(ui,
             RichText::new(
                 "keep the listen port fixed so the router forward and the invite keep pointing at the same place.",
             )
@@ -9342,14 +9684,15 @@ fn network_address_group(
             Some(detail_tag(DetailItem::NetworkAddresses)),
             t,
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.network_public)
+        components::add(
+            ui,
+            components::TextField::singleline(&mut state.network_public)
                 .hint_text("/ip4/<public ip>/tcp/41000 or /dns4/<name>/tcp/41000")
                 .desired_width(field_width)
                 .frame(field_frame(t)),
         )
         .labelled_by(label.id);
-        ui.label(
+        components::label(ui,
             RichText::new(
                 "used first in the invite. tick UPnP or NAT-PMP below to request a mapping, or enter the address yourself.",
             )
@@ -9364,8 +9707,9 @@ fn network_address_group(
             Some(detail_tag(DetailItem::NetworkAddresses)),
             t,
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.network_dial)
+        components::add(
+            ui,
+            components::TextField::singleline(&mut state.network_dial)
                 .hint_text("optional, for a peer that cannot be discovered")
                 .desired_width(field_width)
                 .frame(field_frame(t)),
@@ -9379,14 +9723,15 @@ fn network_address_group(
             Some(detail_tag(DetailItem::NetworkAddresses)),
             t,
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut state.network_relay)
+        components::add(
+            ui,
+            components::TextField::singleline(&mut state.network_relay)
                 .hint_text("optional, /ip4/<relay>/tcp/4001/p2p/<peer id>")
                 .desired_width(field_width)
                 .frame(field_frame(t)),
         )
         .labelled_by(label.id);
-        ui.label(
+        components::label(ui,
             RichText::new(
                 "a relay can carry the connection when peers cannot connect directly; ovvc runs no relay service, so leave this empty unless you have one.",
             )
@@ -9429,7 +9774,8 @@ fn network_address_group(
         match &state.policy {
             None => settings_value(ui, "not loaded yet", t),
             Some(view) => {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(format!(
                         "commune {} / {}",
                         view.guild.profile.name(),
@@ -9439,7 +9785,8 @@ fn network_address_group(
                     .color(t.text),
                 );
                 for row in ovvc_frontend::policy_axis_rows(view) {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(format!(
                             "{:<16} commune {:<14} floor {:<14} effective {}{}",
                             row.axis,
@@ -9461,12 +9808,14 @@ fn network_address_group(
                 } else {
                     "set".to_string()
                 };
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(format!("client floor: {floor}"))
                         .size(m::TYPE_MICRO)
                         .color(t.muted),
                 );
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new("view only")
                         .size(m::TYPE_MICRO)
                         .color(t.muted),
@@ -9574,7 +9923,7 @@ fn draw_settings_page(
         return;
     }
 
-    egui::CentralPanel::default()
+    components::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(t.chat)
@@ -9605,23 +9954,25 @@ fn draw_settings_page(
                     egui::pos2(divider_x + 12.0, full.top()),
                     egui::vec2(rail, full.height()),
                 );
-                ui.scope_builder(
+                components::scope_builder(
+                    ui,
                     egui::UiBuilder::new()
                         .max_rect(nav_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| settings_nav(ui, state, actions, t, nav, scope),
                 );
-                ui.scope_builder(
+                components::scope_builder(
+                    ui,
                     egui::UiBuilder::new()
                         .max_rect(content_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| {
                         // A bright default scrollbar reads as a second divider.
-                        ui.spacing_mut().scroll.bar_width = 1.0;
-                        ui.spacing_mut().scroll.bar_inner_margin = 0.0;
-                        ui.spacing_mut().scroll.foreground_color = false;
-                        ui.visuals_mut().widgets.inactive.bg_fill = t.border;
-                        egui::ScrollArea::vertical()
+                        components::scroll_style(ui).bar_width = 1.0;
+                        components::scroll_style(ui).bar_inner_margin = 0.0;
+                        components::scroll_style(ui).foreground_color = false;
+                        components::visuals_mut(ui).widgets.inactive.bg_fill = t.border;
+                        components::Scroll::vertical()
                             .id_salt("settings-content")
                             .auto_shrink([false, false])
                             .max_width(content)
@@ -9633,12 +9984,13 @@ fn draw_settings_page(
                 // The separator spans the content region, from the first row
                 // to the bottom of the panel. It is dimmer than the structural
                 // border so it separates without competing.
-                ui.painter().vline(
+                components::painter(ui).vline(
                     divider_x,
                     full.y_range(),
                     Stroke::new(1.0, t.border.gamma_multiply(m::SETTINGS_DIVIDER_DIM)),
                 );
-                ui.scope_builder(
+                components::scope_builder(
+                    ui,
                     egui::UiBuilder::new()
                         .max_rect(rail_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
@@ -9646,22 +9998,22 @@ fn draw_settings_page(
                 );
                 // The children were placed absolutely; advance the parent past
                 // the region so the panel's cursor is correct.
-                ui.advance_cursor_after_rect(full);
+                components::advance_cursor_after_rect(ui, full);
             } else {
                 let nav = nav
                     .min(width * 0.35)
                     .max(m::SETTINGS_NAV_MIN.min(width * 0.35));
                 let content = (width - nav - 16.0).max(120.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                components::top_row(ui, |ui| {
+                    components::row_gap(ui, 0.0);
                     settings_nav(ui, state, actions, t, nav, scope);
-                    ui.add_space(16.0);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().scroll.bar_width = 1.0;
-                        ui.spacing_mut().scroll.bar_inner_margin = 0.0;
-                        ui.spacing_mut().scroll.foreground_color = false;
-                        ui.visuals_mut().widgets.inactive.bg_fill = t.border;
-                        egui::ScrollArea::vertical()
+                    components::space(ui, 16.0);
+                    components::scope(ui, |ui| {
+                        components::scroll_style(ui).bar_width = 1.0;
+                        components::scroll_style(ui).bar_inner_margin = 0.0;
+                        components::scroll_style(ui).foreground_color = false;
+                        components::visuals_mut(ui).widgets.inactive.bg_fill = t.border;
+                        components::Scroll::vertical()
                             .id_salt("settings-content-narrow")
                             .auto_shrink([false, false])
                             .max_width(content)
@@ -9671,9 +10023,9 @@ fn draw_settings_page(
                                 // vertical flow explicitly; otherwise the rail
                                 // is placed beside the list and clips off the
                                 // right edge at 760.
-                                ui.vertical(|ui| {
+                                components::column(ui, |ui| {
                                     settings_list(ui, state, actions, t, content, columns);
-                                    ui.add_space(12.0);
+                                    components::space(ui, 12.0);
                                     let rail = content.min(m::SETTINGS_RAIL_MAX);
                                     level_rail(ui, state, actions, t, rail);
                                 });
@@ -9693,7 +10045,8 @@ fn setup_step_content(
     let Some(step) = state.wizard_step else {
         return;
     };
-    ui.label(
+    components::label(
+        ui,
         RichText::new(format!(
             "step {} / {}  {}",
             step.index(),
@@ -9704,13 +10057,14 @@ fn setup_step_content(
         .strong()
         .color(t.bright),
     );
-    ui.add_space(8.0);
+    components::space(ui, 8.0);
 
     match step {
         WizardStep::Identity => {
             settings_label(ui, "display name", Some("required"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.wizard_name)
+            components::add(
+                ui,
+                components::TextField::singleline(&mut state.wizard_name)
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("enter a display name"),
@@ -9726,7 +10080,8 @@ fn setup_step_content(
                     .unwrap_or_else(|| "not generated yet".to_string()),
                 t,
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new(
                     "your key is generated locally. nothing is sent anywhere during setup.",
                 )
@@ -9734,26 +10089,26 @@ fn setup_step_content(
                 .color(t.muted),
             );
             row_divider(ui, t);
-            ui.label(
+            components::label(ui,
                 RichText::new("next is disabled until a display name is entered. no name or presence is prefilled.")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         }
         WizardStep::Commune => {
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "this is your first commune. start one here, or join the one a friend invited you to.",
                 )
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
             );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            components::space(ui, 4.0);
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 6.0);
                 for choice in [WizardCommune::Create, WizardCommune::Join] {
                     let selected = state.wizard_commune == choice;
-                    let mut button = egui::Button::new(
+                    let mut button = components::Button::new(
                         RichText::new(format!("[ {} ]", choice.label()))
                             .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
@@ -9761,30 +10116,31 @@ fn setup_step_content(
                     if selected {
                         button = button.fill(t.select_bg);
                     }
-                    if ui.add(button).clicked() {
+                    if components::add(ui, button).clicked() {
                         state.wizard_commune = choice;
                     }
                 }
             });
-            ui.add_space(8.0);
+            components::space(ui, 8.0);
             match state.wizard_commune {
                 WizardCommune::Create => {
                     settings_label(ui, "commune name", Some("required"), t);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.wizard_commune_name)
+                    components::add(
+                        ui,
+                        components::TextField::singleline(&mut state.wizard_commune_name)
                             .frame(field_frame(t))
                             .desired_width(320.0)
                             .hint_text("for example: late night devs"),
                     );
                     row_divider(ui, t);
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "the commune is created on this machine and starts with a #general channel. it is not sent to a server.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
                     );
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "after you finish, ovvc brings it online and shows the invite to send a friend.",
                         )
@@ -9794,15 +10150,16 @@ fn setup_step_content(
                 }
                 WizardCommune::Join => {
                     settings_label(ui, "invite code", Some("required"), t);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.wizard_join_code)
+                    components::add(
+                        ui,
+                        components::TextField::multiline(&mut state.wizard_join_code)
                             .frame(field_frame(t))
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
                             .hint_text("paste the invite your friend sent"),
                     );
                     row_divider(ui, t);
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "the friend's app must be running and their commune online while you join. the code is the whole invitation.",
                         )
@@ -9814,7 +10171,7 @@ fn setup_step_content(
         }
         WizardStep::Profile => {
             settings_label(ui, "avatar", Some("optional"), t);
-            ui.horizontal(|ui| {
+            components::row(ui, |ui| {
                 let author = state.identity.unwrap_or(ovvc_core::AuthorId([0; 32]));
                 avatar_tile(
                     ui,
@@ -9824,7 +10181,7 @@ fn setup_step_content(
                     state.avatar_image(author),
                     t,
                 );
-                ui.add_space(6.0);
+                components::space(ui, 6.0);
                 if icon_button(ui, Icon::Add, "pick image", "Choose an avatar image", t).clicked() {
                     actions.push(Action::PickAvatar);
                 }
@@ -9835,7 +10192,8 @@ fn setup_step_content(
                     state.avatar_hashes.remove(&author);
                     state.pending_avatar = None;
                 }
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(if state.avatar_image(author).is_some() {
                         "image avatar"
                     } else {
@@ -9848,8 +10206,9 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "bio", Some("optional"), t);
-            let bio = ui.add(
-                egui::TextEdit::multiline(&mut state.wizard_bio)
+            let bio = components::add(
+                ui,
+                components::TextField::multiline(&mut state.wizard_bio)
                     .frame(field_frame(t))
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
@@ -9858,7 +10217,7 @@ fn setup_step_content(
             ui.ctx().accesskit_node_builder(bio.id, |builder| {
                 builder.set_label("bio");
             });
-            ui.label(
+            components::label(ui,
                 RichText::new(format!(
                     "{} bytes  ·  up to {MAX_PROFILE_LINKS} links of {MAX_PROFILE_LINK_BYTES} bytes in the profile editor",
                     MAX_PROFILE_ABOUT_BYTES
@@ -9866,7 +10225,8 @@ fn setup_step_content(
                 .size(m::SETTINGS_METADATA)
                 .color(t.muted),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("published to the commune profile when setup finishes.")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -9874,17 +10234,18 @@ fn setup_step_content(
             row_divider(ui, t);
         }
         WizardStep::Theme => {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("no theme is selected until you choose one")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            components::space(ui, 4.0);
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 6.0);
                 for (index, preset) in theme::Preset::all().iter().enumerate() {
                     let selected = state.wizard_theme_index == Some(index);
-                    let mut button = egui::Button::new(
+                    let mut button = components::Button::new(
                         RichText::new(format!("[ {} ]", preset.label()))
                             .size(m::TYPE_LABEL)
                             .color(if selected { t.select_fg } else { t.text }),
@@ -9892,7 +10253,10 @@ fn setup_step_content(
                     if selected {
                         button = button.fill(t.select_bg);
                     }
-                    if ui.add(button).on_hover_text(preset.description()).clicked() {
+                    if components::add(ui, button)
+                        .on_hover_text(preset.description())
+                        .clicked()
+                    {
                         state.wizard_theme_index = Some(index);
                         // The preview follows the current selection only after
                         // a choice is made.
@@ -9900,20 +10264,22 @@ fn setup_step_content(
                     }
                 }
             });
-            ui.add_space(6.0);
+            components::space(ui, 6.0);
             match state
                 .wizard_theme_index
                 .and_then(|index| theme::Preset::all().get(index))
             {
                 Some(preset) => {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new(preset.description())
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
                 }
                 None => {
-                    ui.label(
+                    components::label(
+                        ui,
                         RichText::new("no theme selected")
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
@@ -9949,7 +10315,7 @@ fn setup_step_content(
                 settings_value(ui, "balanced", t);
                 row_divider(ui, t);
             }
-            ui.label(
+            components::label(ui,
                 RichText::new("the app opens the default audio device; the call panel owns the live voice controls.")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -9957,13 +10323,14 @@ fn setup_step_content(
         }
         WizardStep::Network => {
             settings_label(ui, "listen address", Some("one address"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.network_listen)
+            components::add(
+                ui,
+                components::TextField::singleline(&mut state.network_listen)
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("/ip4/0.0.0.0/tcp/41000"),
             );
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "ovvc listens on the address above. a friend on the same network can reach it directly.",
                 )
@@ -9973,13 +10340,14 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "public invite address", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.network_public)
+            components::add(
+                ui,
+                components::TextField::singleline(&mut state.network_public)
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("/ip4/203.0.113.5/tcp/41000 or /dns4/example.net/tcp/41000"),
             );
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "a friend outside your network dials this. tick UPnP or NAT-PMP below to request a mapping, or forward the listen port manually and put the public IP or DNS name here.",
                 )
@@ -9989,8 +10357,9 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "dial address", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.network_dial)
+            components::add(
+                ui,
+                components::TextField::singleline(&mut state.network_dial)
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("optional, for a peer that cannot be discovered"),
@@ -9998,13 +10367,14 @@ fn setup_step_content(
             row_divider(ui, t);
 
             settings_label(ui, "relay address", Some("optional"), t);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.network_relay)
+            components::add(
+                ui,
+                components::TextField::singleline(&mut state.network_relay)
                     .frame(field_frame(t))
                     .desired_width(320.0)
                     .hint_text("/ip4/<relay>/tcp/4001/p2p/<peer id>"),
             );
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "a relay can reserve a circuit for this connection; ovvc does not run a relay service, so leave this empty unless you have one.",
                 )
@@ -10086,24 +10456,26 @@ fn setup_step_content(
             #[cfg(feature = "unbacked-ui")]
             rows.push(("plugins", "none".to_string()));
             for (label, value) in rows {
-                ui.horizontal(|ui| {
-                    ui.label(
+                components::row(ui, |ui| {
+                    components::label(
+                        ui,
                         RichText::new(format!("{label:<10}"))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
-                    ui.label(RichText::new(value).size(m::TYPE_SMALL).color(t.text));
+                    components::label(ui, RichText::new(value).size(m::TYPE_SMALL).color(t.text));
                 });
             }
             row_divider(ui, t);
-            ui.label(
+            components::label(ui,
                 RichText::new(
                     "the review lists every choice, including the ones left off, so nothing is hidden.",
                 )
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
             );
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("finish is enabled when the identity and theme steps are complete.")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -10127,7 +10499,7 @@ fn draw_setup_page(
     }
 
     let mut close = false;
-    egui::Panel::top("setup-header")
+    components::Panel::top("setup-header")
         .exact_size(34.0)
         .frame(
             egui::Frame::new()
@@ -10136,29 +10508,31 @@ fn draw_setup_page(
                 .inner_margin(egui::Margin::symmetric(10, 5)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(
+            components::centered_row(ui, |ui| {
+                components::label(
+                    ui,
                     RichText::new("setup")
                         .size(m::TYPE_BODY_READ)
                         .strong()
                         .color(t.bright),
                 );
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(format!("{} / {}", step.index(), WizardStep::steps().len()))
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
                 );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("[x] cancel")
-                                    .size(m::TYPE_SMALL)
-                                    .color(t.muted),
-                            )
-                            .frame(false),
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+                    if components::add(
+                        ui,
+                        components::Button::new(
+                            RichText::new("[x] cancel")
+                                .size(m::TYPE_SMALL)
+                                .color(t.muted),
                         )
-                        .clicked()
+                        .frame(false),
+                    )
+                    .clicked()
                     {
                         close = true;
                     }
@@ -10170,7 +10544,7 @@ fn draw_setup_page(
         return;
     }
 
-    egui::Panel::bottom("setup-footer")
+    components::Panel::bottom("setup-footer")
         .exact_size(44.0)
         .frame(
             egui::Frame::new()
@@ -10179,17 +10553,22 @@ fn draw_setup_page(
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            components::centered_row(ui, |ui| {
                 let back_enabled = step.index() > 1;
-                let back = ui.add_enabled(back_enabled, egui::Button::new("[<] back"));
+                let back =
+                    components::add_enabled(ui, back_enabled, components::Button::new("[<] back"));
                 if tooltip(back, "Go to the previous step", t).clicked() {
                     state.wizard_step = Some(step.previous());
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                     if step == WizardStep::Review {
                         let can_finish = state.wizard_step_valid(WizardStep::Identity)
                             && state.wizard_step_valid(WizardStep::Theme);
-                        let finish = ui.add_enabled(can_finish, egui::Button::new("[>] finish"));
+                        let finish = components::add_enabled(
+                            ui,
+                            can_finish,
+                            components::Button::new("[>] finish"),
+                        );
                         if tooltip(finish, "Finish setup and open the app", t).clicked() {
                             if let Some(index) = state.wizard_theme_index
                                 && let Some(preset) = theme::Preset::all().get(index).copied()
@@ -10207,7 +10586,11 @@ fn draw_setup_page(
                         }
                     } else {
                         let can_next = state.wizard_step_valid(step);
-                        let next = ui.add_enabled(can_next, egui::Button::new("[>] next"));
+                        let next = components::add_enabled(
+                            ui,
+                            can_next,
+                            components::Button::new("[>] next"),
+                        );
                         if tooltip(next, "Go to the next step", t).clicked() {
                             state.wizard_step = Some(step.next());
                         }
@@ -10216,7 +10599,7 @@ fn draw_setup_page(
             });
         });
 
-    egui::Panel::left("setup-steps")
+    components::Panel::left("setup-steps")
         .exact_size(260.0)
         .frame(
             egui::Frame::new()
@@ -10225,12 +10608,13 @@ fn draw_setup_page(
                 .inner_margin(egui::Margin::symmetric(10, 8)),
         )
         .show(ui, |ui| {
-            ui.label(
+            components::label(
+                ui,
                 RichText::new("nothing is assumed")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
             );
-            ui.add_space(6.0);
+            components::space(ui, 6.0);
             for candidate in WizardStep::steps() {
                 let marker = if candidate == step {
                     "[>]"
@@ -10246,33 +10630,34 @@ fn draw_setup_page(
                 } else {
                     t.faint
                 };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!(
-                                "{marker} {}  {}",
-                                candidate.index(),
-                                candidate.label()
-                            ))
-                            .size(m::TYPE_LABEL)
-                            .color(color),
-                        )
-                        .frame(false),
+                if components::add(
+                    ui,
+                    components::Button::new(
+                        RichText::new(format!(
+                            "{marker} {}  {}",
+                            candidate.index(),
+                            candidate.label()
+                        ))
+                        .size(m::TYPE_LABEL)
+                        .color(color),
                     )
-                    .clicked()
+                    .frame(false),
+                )
+                .clicked()
                 {
                     state.wizard_step = Some(candidate);
                 }
             }
-            ui.add_space(6.0);
-            ui.label(
+            components::space(ui, 6.0);
+            components::label(
+                ui,
                 RichText::new("steps select by keyboard or mouse\nnext validates the current step")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
             );
         });
 
-    egui::CentralPanel::default()
+    components::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(t.chat)
@@ -10280,7 +10665,7 @@ fn draw_setup_page(
                 .inner_margin(egui::Margin::symmetric(16, 10)),
         )
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
+            components::Scroll::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     setup_step_content(ui, state, actions, t);
@@ -10342,40 +10727,51 @@ pub(crate) fn format_time(timestamp: u64) -> String {
 }
 
 fn day_rule(ui: &mut egui::Ui, day: &str, t: &theme::Palette) {
-    ui.add_space(5.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    components::space(ui, 5.0);
+    components::row(ui, |ui| {
+        components::row_gap(ui, 6.0);
         let side = ((ui.available_width() - 96.0) / 2.0).max(6.0);
-        let (left, _) = ui.allocate_exact_size(egui::vec2(side, 1.0), Sense::hover());
-        ui.painter()
-            .hline(left.x_range(), left.center().y, Stroke::new(1.0, t.border));
-        ui.label(RichText::new(day).size(t.small).color(t.muted));
-        let (right, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        let (left, _) = components::allocate_exact_size(ui, egui::vec2(side, 1.0), Sense::hover());
+        components::painter(ui).hline(left.x_range(), left.center().y, Stroke::new(1.0, t.border));
+        components::label(ui, RichText::new(day).size(t.small).color(t.muted));
+        let (right, _) = components::allocate_exact_size(
+            ui,
+            egui::vec2(ui.available_width(), 1.0),
+            Sense::hover(),
+        );
         if right.width() > 2.0 {
-            ui.painter().hline(
+            components::painter(ui).hline(
                 right.x_range(),
                 right.center().y,
                 Stroke::new(1.0, t.border),
             );
         }
     });
-    ui.add_space(4.0);
+    components::space(ui, 4.0);
 }
 
 fn new_messages_rule(ui: &mut egui::Ui, t: &theme::Palette) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("new messages").size(t.small).color(t.yellow));
-        let (line, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    components::space(ui, 4.0);
+    components::row(ui, |ui| {
+        components::row_gap(ui, 6.0);
+        components::label(
+            ui,
+            RichText::new("new messages").size(t.small).color(t.yellow),
+        );
+        let (line, _) = components::allocate_exact_size(
+            ui,
+            egui::vec2(ui.available_width(), 1.0),
+            Sense::hover(),
+        );
         if line.width() > 2.0 {
-            ui.painter()
-                .hline(line.x_range(), line.center().y, Stroke::new(1.0, t.yellow));
+            components::painter(ui).hline(
+                line.x_range(),
+                line.center().y,
+                Stroke::new(1.0, t.yellow),
+            );
         }
     });
-    ui.add_space(4.0);
+    components::space(ui, 4.0);
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 
 use std::time::Instant;
 
+use crate::components;
 use crate::loading;
 use crate::metrics as m;
 use crate::widgets::{self, StageTone, Tone};
@@ -27,8 +28,8 @@ pub fn draw(
     crate::motion::install(ui.ctx(), state.reduced_motion, state.motion_level);
     let t = theme::palette(ui.ctx());
     let full = ui.max_rect();
-    ui.painter().rect_filled(full, 0.0, t.bg);
-    ui.painter().rect_stroke(
+    components::painter(ui).rect_filled(full, 0.0, t.bg);
+    components::painter(ui).rect_stroke(
         full.shrink(0.5),
         0.0,
         Stroke::new(1.0, t.border),
@@ -42,13 +43,14 @@ pub fn draw(
     draw_strip(ui, full, startup, &t);
 
     let body = Rect::from_min_max(pos2(full.min.x, full.min.y + 26.0), full.max);
-    ui.scope_builder(
+    components::scope_builder(
+        ui,
         UiBuilder::new()
             .max_rect(body)
             .layout(Layout::top_down(Align::Min)),
         |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.add_space(8.0);
+            components::gap(ui, vec2(0.0, 0.0));
+            components::space(ui, 8.0);
 
             if phase == Phase::Failure {
                 draw_failure_header(ui, startup, width, &t, actions);
@@ -56,8 +58,9 @@ pub fn draw(
                 draw_progress_header(ui, startup, state, phase, &t);
             }
 
-            ui.add_space(4.0);
-            ui.scope_builder(
+            components::space(ui, 4.0);
+            components::scope_builder(
+                ui,
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(
                         pos2(full.min.x + 16.0, full.min.y + stage_top(phase)),
@@ -65,9 +68,9 @@ pub fn draw(
                     ))
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    components::gap(ui, vec2(0.0, 0.0));
                     widgets::rule(ui, &t);
-                    ui.add_space(4.0);
+                    components::space(ui, 4.0);
                     draw_stages(ui, startup, &t);
                 },
             );
@@ -80,7 +83,8 @@ pub fn draw(
                     // window, so this only happens if the user shrinks it.
                     return;
                 }
-                ui.scope_builder(
+                components::scope_builder(
+                    ui,
                     UiBuilder::new()
                         .max_rect(Rect::from_min_size(
                             pos2(full.min.x + 16.0, top),
@@ -95,14 +99,15 @@ pub fn draw(
                 pos2(full.min.x, full.min.y + height - 40.0),
                 vec2(width, 40.0),
             );
-            ui.scope_builder(
+            components::scope_builder(
+                ui,
                 UiBuilder::new()
                     .max_rect(footer_rect)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    components::gap(ui, vec2(0.0, 0.0));
                     widgets::rule(ui, &t);
-                    ui.add_space(8.0);
+                    components::space(ui, 8.0);
                     draw_footer(ui, startup, phase, &t, actions);
                 },
             );
@@ -133,33 +138,35 @@ pub fn log_height(height: f32, phase: Phase) -> f32 {
 
 fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palette) {
     let strip = Rect::from_min_size(full.min, vec2(full.width(), 26.0));
-    ui.painter().rect_filled(strip, 0.0, t.panel);
-    ui.painter().hline(
+    components::painter(ui).rect_filled(strip, 0.0, t.panel);
+    components::painter(ui).hline(
         strip.x_range(),
         strip.max.y - 0.5,
         Stroke::new(1.0, t.border),
     );
-    ui.scope_builder(
+    components::scope_builder(
+        ui,
         UiBuilder::new()
             .max_rect(strip)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.add_space(12.0);
-            ui.label(
+            components::gap(ui, vec2(0.0, 0.0));
+            components::space(ui, 12.0);
+            components::label(
+                ui,
                 RichText::new("ovvc")
                     .size(m::TYPE_LABEL)
                     .strong()
                     .color(t.bright),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(12.0);
+            components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
+                components::space(ui, 12.0);
                 let count = format!("{} / {}", startup.done_count(), Stage::ALL.len());
-                ui.label(RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
+                components::label(ui, RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
             });
         },
     );
-    let drag = ui.interact(strip, egui::Id::unique("startup-drag"), Sense::drag());
+    let drag = components::interact(ui, strip, egui::Id::unique("startup-drag"), Sense::drag());
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
@@ -182,17 +189,19 @@ fn draw_progress_header(
     } else {
         ("starting up", current_action(startup, state))
     };
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    components::row(ui, |ui| {
+        components::space(ui, 16.0);
         // The spinner is the real theme-mapped widget, not a drawn stand-in.
         let _spinner = loading::spinner_sized(ui, 5.0);
-        ui.add_space(11.0);
-        ui.allocate_ui_with_layout(
+        components::space(ui, 11.0);
+        components::allocate_ui_with_layout(
+            ui,
             vec2(ui.available_width() - 16.0, 52.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                ui.label(
+                components::gap(ui, vec2(0.0, 2.0));
+                components::label(
+                    ui,
                     RichText::new(title)
                         .size(m::TYPE_BODY_READ)
                         .strong()
@@ -203,7 +212,8 @@ fn draw_progress_header(
                 } else {
                     t.text
                 };
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(action)
                         .size(m::TYPE_MICRO)
                         .color(action_color),
@@ -211,7 +221,7 @@ fn draw_progress_header(
             },
         );
     });
-    ui.add_space(6.0);
+    components::space(ui, 6.0);
 }
 
 fn draw_failure_header(
@@ -226,20 +236,23 @@ fn draw_failure_header(
     };
     let title = failure_title(failure);
     let class = format!("! {}", failure.class.label());
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(
+    components::row(ui, |ui| {
+        components::space(ui, 16.0);
+        components::label(
+            ui,
             RichText::new("!")
                 .size(m::TYPE_HEADING)
                 .strong()
                 .color(t.yellow),
         );
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
+        components::space(ui, 8.0);
+        components::allocate_ui_with_layout(
+            ui,
             vec2(width - 60.0, 24.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.label(
+                components::label(
+                    ui,
                     RichText::new(title)
                         .size(m::TYPE_READ)
                         .strong()
@@ -248,17 +261,18 @@ fn draw_failure_header(
             },
         );
     });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(
+    components::space(ui, 4.0);
+    components::row(ui, |ui| {
+        components::space(ui, 16.0);
+        components::label(
+            ui,
             RichText::new(class)
                 .size(m::TYPE_MICRO)
                 .strong()
                 .color(t.yellow),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(16.0);
+        components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
+            components::space(ui, 16.0);
             let (icon, label, help) = if startup.details_open() {
                 ("^", "hide details", "Hide the startup log")
             } else {
@@ -269,15 +283,17 @@ fn draw_failure_header(
             }
         });
     });
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.allocate_ui_with_layout(
+    components::space(ui, 2.0);
+    components::row(ui, |ui| {
+        components::space(ui, 16.0);
+        components::allocate_ui_with_layout(
+            ui,
             vec2(width - 32.0, 28.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.add(
-                    egui::Label::new(
+                components::add(
+                    ui,
+                    components::Label::new(
                         RichText::new(&failure.message)
                             .size(m::TYPE_MICRO)
                             .color(t.text),
@@ -317,21 +333,22 @@ fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTon
 
 fn draw_log(ui: &mut egui::Ui, startup: &Startup, height: f32, t: &theme::Palette) {
     widgets::log_pane(ui, "startup-log", height, t, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
+        components::row(ui, |ui| {
+            components::label(
+                ui,
                 RichText::new("log")
                     .size(m::TYPE_SMALL)
                     .strong()
                     .color(t.bright),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
                 let count = format!("{} events", startup.log().len());
-                ui.label(RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
+                components::label(ui, RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
             });
         });
-        ui.add_space(2.0);
+        components::space(ui, 2.0);
         widgets::rule(ui, t);
-        ui.add_space(4.0);
+        components::space(ui, 4.0);
         for entry in startup.log() {
             let (tag_color, message_color) = match entry.tone {
                 crate::startup::Tone::Good => (t.accent, t.text),
@@ -364,8 +381,8 @@ fn draw_footer(
     t: &theme::Palette,
     actions: &mut Vec<StartupAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    components::row(ui, |ui| {
+        components::space(ui, 16.0);
         match phase {
             Phase::Failure => {
                 // A plugin policy failure cannot be retried from here: the
@@ -384,7 +401,7 @@ fn draw_footer(
                     if retry.clicked() {
                         actions.push(StartupAction::Retry);
                     }
-                    ui.add_space(8.0);
+                    components::space(ui, 8.0);
                 }
                 // Security and policy failures are not bypassable by opening
                 // offline, so the button is absent rather than dead.
@@ -404,7 +421,7 @@ fn draw_footer(
                     if offline.clicked() {
                         actions.push(StartupAction::OpenOffline);
                     }
-                    ui.add_space(8.0);
+                    components::space(ui, 8.0);
                 }
                 let quit = widgets::tooltip(
                     widgets::bordered_button(ui, "[x] quit", t, Tone::Quiet),
@@ -424,8 +441,8 @@ fn draw_footer(
                 if widgets::icon_text_button(ui, icon, label, help, t).clicked() {
                     actions.push(StartupAction::ToggleDetails);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(16.0);
+                components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
+                    components::space(ui, 16.0);
                     if widgets::icon_text_button(
                         ui,
                         "x",
@@ -437,7 +454,7 @@ fn draw_footer(
                     {
                         actions.push(StartupAction::Cancel);
                     }
-                    ui.add_space(12.0);
+                    components::space(ui, 12.0);
                     if widgets::icon_text_button(
                         ui,
                         ">",
@@ -461,7 +478,7 @@ fn draw_footer(
                     actions.push(StartupAction::ToggleDetails);
                 }
                 if startup.details_open() {
-                    ui.add_space(12.0);
+                    components::space(ui, 12.0);
                     if widgets::icon_text_button(
                         ui,
                         "c",
@@ -474,8 +491,8 @@ fn draw_footer(
                         actions.push(StartupAction::CopyLog);
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(16.0);
+                components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
+                    components::space(ui, 16.0);
                     if widgets::icon_text_button(
                         ui,
                         "x",

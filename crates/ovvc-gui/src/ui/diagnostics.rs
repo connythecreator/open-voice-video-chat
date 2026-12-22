@@ -19,7 +19,7 @@ pub(super) fn draw_diagnostics_page(
         return;
     }
 
-    egui::CentralPanel::default()
+    components::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(t.chat)
@@ -27,22 +27,22 @@ pub(super) fn draw_diagnostics_page(
                 .inner_margin(egui::Margin::symmetric(12, 8)),
         )
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
+            components::Scroll::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.label(
+                    components::label(ui,
                         RichText::new("diagnostics stay out of the main chat")
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "the error list keeps the codes and this screen keeps the log path. raw internal messages are never shown.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
                     );
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     section_header(ui, "error classes", t);
                     for (label, colour, text) in [
                         ("! bug", t.red, "a failure that names the log file"),
@@ -51,12 +51,12 @@ pub(super) fn draw_diagnostics_page(
                         ("! policy", t.cyan, "a policy view or refusal"),
                         ("! error", t.bright, "a user-facing failure"),
                     ] {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(m::TYPE_MICRO).strong().color(colour));
-                            ui.label(RichText::new(text).size(m::TYPE_MICRO).color(t.muted));
+                        components::row(ui, |ui| {
+                            components::label(ui, RichText::new(label).size(m::TYPE_MICRO).strong().color(colour));
+                            components::label(ui, RichText::new(text).size(m::TYPE_MICRO).color(t.muted));
                         });
                     }
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     section_header(ui, "current alert", t);
                     let latest = state
                         .error_entries
@@ -65,17 +65,17 @@ pub(super) fn draw_diagnostics_page(
                     match latest {
                         Some(code) => {
                             let (kind, colour) = alert_style(Some(code.class), t);
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(format!("{kind}  {}  {}", code.id, code.title))
                                     .size(m::TYPE_MICRO)
                                     .color(colour),
                             );
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(code.detail)
                                     .size(m::TYPE_MICRO)
                                     .color(t.text),
                             );
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(format!("do  {}", code.action))
                                     .size(m::TYPE_MICRO)
                                     .color(t.muted),
@@ -83,7 +83,7 @@ pub(super) fn draw_diagnostics_page(
                             if let Some(log) = &state.error_log
                                 && visible(DetailItem::Connection, state.detail_level)
                             {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new(format!("log {log}"))
                                         .size(m::TYPE_MICRO)
                                         .color(t.muted),
@@ -92,14 +92,14 @@ pub(super) fn draw_diagnostics_page(
                         }
                         None => match &state.notice {
                             Some(notice) => {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new(format!("notice  {notice}"))
                                         .size(m::TYPE_MICRO)
                                         .color(t.accent),
                                 );
                             }
                             None => {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new("-- no current alert --")
                                         .size(m::TYPE_MICRO)
                                         .color(t.muted),
@@ -107,9 +107,9 @@ pub(super) fn draw_diagnostics_page(
                             }
                         },
                     }
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     section_header(ui, "service", t);
-                    ui.label(
+                    components::label(ui,
                         RichText::new(format!(
                             "version   {}",
                             state.daemon_version.as_deref().unwrap_or("unknown")
@@ -119,54 +119,54 @@ pub(super) fn draw_diagnostics_page(
                     );
                     if visible(DetailItem::Connection, state.detail_level) {
                         if let Some(status) = &state.status {
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(format!("data      {}", status.data_dir))
                                     .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                         }
                         if let Some(log) = &state.error_log {
-                            ui.label(
+                            components::label(ui,
                                 RichText::new(format!("log       {log}"))
                                     .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                         } else {
-                            ui.label(
+                            components::label(ui,
                                 RichText::new("log       (no bug has named a path this session)")
                                     .size(m::TYPE_MICRO)
                                     .color(t.muted),
                             );
                         }
                     }
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     section_header(ui, "network", t);
                     let facts = connection_facts(state);
-                    ui.label(
+                    components::label(ui,
                         RichText::new(facts.net_label())
                             .size(m::TYPE_MICRO)
                             .color(if facts.online { t.green } else { t.red }),
                     );
                     if visible(DetailItem::Connection, state.detail_level) {
-                        ui.label(
+                        components::label(ui,
                             RichText::new(facts.peer_label())
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
                     if visible(DetailItem::Policy, state.detail_level) {
-                        ui.add_space(6.0);
+                        components::space(ui, 6.0);
                         section_header(ui, "policy", t);
                         match &state.policy {
                             None => {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new("not loaded yet")
                                         .size(m::TYPE_MICRO)
                                         .color(t.muted),
                                 );
                             }
                             Some(view) => {
-                                ui.label(
+                                components::label(ui,
                                     RichText::new(format!(
                                         "commune {} / {}",
                                         view.guild.profile.name(),
@@ -176,7 +176,7 @@ pub(super) fn draw_diagnostics_page(
                                     .color(t.text),
                                 );
                                 for row in ovvc_frontend::policy_axis_rows(view) {
-                                    ui.label(
+                                    components::label(ui,
                                         RichText::new(format!(
                                             "{:<16} commune {:<14} floor {:<14} effective {}{}",
                                             row.axis,
@@ -189,7 +189,7 @@ pub(super) fn draw_diagnostics_page(
                                         .color(if row.raised { t.yellow } else { t.muted }),
                                     );
                                 }
-                                ui.label(
+                                components::label(ui,
                                     RichText::new("view only")
                                         .size(m::TYPE_MICRO)
                                         .color(t.muted),
@@ -197,9 +197,9 @@ pub(super) fn draw_diagnostics_page(
                             }
                         }
                     }
-                    ui.add_space(6.0);
+                    components::space(ui, 6.0);
                     section_header(ui, "actions", t);
-                    ui.horizontal_wrapped(|ui| {
+                    components::wrapped_row(ui, |ui| {
                         if let Some(log) = &state.error_log
                             && icon_text_button(ui, "c", "copy log path", "Copy the log path", t).clicked()
                         {
@@ -221,15 +221,15 @@ pub(super) fn draw_diagnostics_page(
                             state.diagnostics_confirm_shutdown = true;
                         }
                     });
-                    ui.label(
+                    components::label(ui,
                         RichText::new(
                             "diagnostics is the only place for the log path and policy notes; the main chat stays clean.",
                         )
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
                     );
-                    ui.add_space(4.0);
-                    ui.label(
+                    components::space(ui, 4.0);
+                    components::label(ui,
                         RichText::new("TUI / diagnostics: /status /config /policy, same data, text only")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),

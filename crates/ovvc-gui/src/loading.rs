@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use egui::{Color32, Sense};
 
+use crate::components;
 use crate::theme::{Palette, palette};
 
 /// How long each mask is held, matching the GIF's frame delay.
@@ -192,7 +193,8 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
     let cell = cell.max(2.0);
     let gap = (cell * 0.25).max(1.0);
     let side = cell * 3.0 + gap * 2.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
+    let (rect, response) =
+        components::allocate_exact_size(ui, egui::vec2(side, side), Sense::hover());
 
     // Read the palette on every frame, not once when the widget is created:
     // a live preset change must restyle the grid without a restart.
@@ -205,7 +207,7 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
     };
     let colors = cell_colors(state_at_ms(elapsed_ms), &palette);
 
-    let painter = ui.painter();
+    let painter = components::painter(ui);
     let radius = egui::CornerRadius::same((cell * 0.3).round().clamp(1.0, 4.0) as u8);
     for (index, color) in colors.into_iter().enumerate() {
         let column = (index % 3) as f32;

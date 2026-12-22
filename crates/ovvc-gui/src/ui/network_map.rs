@@ -17,7 +17,7 @@ pub(super) fn draw_network_map_page(
         return;
     }
 
-    egui::CentralPanel::default()
+    components::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(t.bg)
@@ -39,8 +39,8 @@ pub(super) fn draw_network_map_page(
                 (canvas, panel)
             };
 
-            let (canvas, _) = ui.allocate_exact_size(canvas_area.size(), Sense::hover());
-            let painter = ui.painter().with_clip_rect(canvas);
+            let (canvas, _) = components::allocate_exact_size(ui, canvas_area.size(), Sense::hover());
+            let painter = components::painter(ui).with_clip_rect(canvas);
             let facts = connection_facts(state);
             let name = state
                 .identity
@@ -65,9 +65,9 @@ pub(super) fn draw_network_map_page(
             // label; otherwise a screen reader (and the render test) sees only
             // the canvas and the legend.
             let device_label = format!("you / {name}, this device");
-            let device = ui.interact(
+            let device = components::interact(ui,
                 center_rect,
-                ui.scope_id().with("network-map-device"),
+                components::scope_id(ui).with("network-map-device"),
                 Sense::hover(),
             );
             device.widget_info(|| {
@@ -192,29 +192,29 @@ pub(super) fn draw_network_map_page(
                 y += 13.0;
             }
 
-            let mut panel_ui = ui.new_child(
+            let mut panel_ui = components::new_child(ui,
                 egui::UiBuilder::new()
                     .max_rect(panel_area)
                     .layout(egui::Layout::top_down(Align::Min)),
             );
-            panel_ui.set_width(panel_area.width());
-            panel_ui.label(
+            components::set_width(&mut panel_ui, panel_area.width());
+            components::label(&mut panel_ui,
                 RichText::new("connection")
                     .size(m::TYPE_LABEL)
                     .strong()
                     .color(t.bright),
             );
-            panel_ui.label(
+            components::label(&mut panel_ui,
                 RichText::new(facts.net_label())
                     .size(m::TYPE_SMALL)
                     .color(if facts.online { t.green } else { t.red }),
             );
-            panel_ui.label(
+            components::label(&mut panel_ui,
                 RichText::new(facts.status_word())
                     .size(m::TYPE_SMALL)
                     .color(if facts.online { t.green } else { t.muted }),
             );
-            panel_ui.label(
+            components::label(&mut panel_ui,
                 RichText::new(facts.peer_label())
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -222,24 +222,24 @@ pub(super) fn draw_network_map_page(
             if icon_text_button(ui, "r", "refresh", "Refresh this screen", t).clicked() {
                 actions.push(Action::Refresh);
             }
-            panel_ui.add_space(6.0);
+            components::space(&mut panel_ui, 6.0);
             let swarms_heading = format!("swarms {}", swarm_nodes.len());
             section_header(&mut panel_ui, &swarms_heading, t);
             for (title, subtitle, _) in &swarm_nodes {
-                panel_ui.label(RichText::new(title).size(m::TYPE_SMALL).color(t.text));
-                panel_ui.label(RichText::new(subtitle).size(m::TYPE_MICRO).color(t.muted));
+                components::label(&mut panel_ui, RichText::new(title).size(m::TYPE_SMALL).color(t.text));
+                components::label(&mut panel_ui, RichText::new(subtitle).size(m::TYPE_MICRO).color(t.muted));
             }
-            panel_ui.add_space(6.0);
+            components::space(&mut panel_ui, 6.0);
             for text in [
                 "solid: direct link",
                 "dashed: relayed link",
                 "ring: swarm boundary",
                 "dot: peer device",
             ] {
-                panel_ui.label(RichText::new(text).size(m::TYPE_SMALL).color(t.muted));
+                components::label(&mut panel_ui, RichText::new(text).size(m::TYPE_SMALL).color(t.muted));
             }
-            panel_ui.add_space(6.0);
-            panel_ui.label(
+            components::space(&mut panel_ui, 6.0);
+            components::label(&mut panel_ui,
                 RichText::new(
                     "the circle is the readable form of the same data as the TUI tree. solid links are direct.",
                 )
