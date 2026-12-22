@@ -7462,7 +7462,6 @@ mod tests {
 
     fn audio_stats(latency_ms: u64) -> VoiceAudioStats {
         VoiceAudioStats {
-            bands: [0.0; 12],
             backend: "pipewire".to_string(),
             captured: 480,
             packets: 24,

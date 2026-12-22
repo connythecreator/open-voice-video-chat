@@ -524,15 +524,22 @@ pub(crate) fn draw_guild_tabs(
                     state.dialog_input.clear();
                     state.dialog = Dialog::CreateGuild;
                 }
-                if icon_button(ui, Icon::Join, "join", "Join a commune with an invite", t).clicked() {
+                if icon_button(ui, Icon::Join, "join", "Join a commune with an invite", t).clicked()
+                {
                     state.dialog_input.clear();
                     state.dialog = Dialog::Join;
                 }
                 // Invite is no longer offered under the commune name, but the
                 // action remains reachable from the guild tab.
                 if state.selected_guild.is_some()
-                    && icon_button(ui, Icon::Invite, "invite", "Create an invite for this commune", t)
-                        .clicked()
+                    && icon_button(
+                        ui,
+                        Icon::Invite,
+                        "invite",
+                        "Create an invite for this commune",
+                        t,
+                    )
+                    .clicked()
                 {
                     state.invite_code.clear();
                     state.dialog_input.clear();
@@ -836,7 +843,8 @@ pub(crate) fn draw_channel_sidebar(
                         // hides a control that works.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon_button(ui, Icon::Add, "create channel", "Create a channel", t).clicked()
+                            if icon_button(ui, Icon::Add, "create channel", "Create a channel", t)
+                                .clicked()
                             {
                                 state.dialog_input.clear();
                                 state.channel_kind = ChannelKind::Text;
@@ -953,7 +961,15 @@ fn channel_row(
     }
     focus_ring(ui, &response, t);
     response.context_menu(|ui| {
-        if icon_button(ui, Icon::More, "channel", "Rename, move or mute this channel", t).clicked() {
+        if icon_button(
+            ui,
+            Icon::More,
+            "channel",
+            "Rename, move or mute this channel",
+            t,
+        )
+        .clicked()
+        {
             state.begin_channel_settings(channel.id);
             ui.close();
         }
@@ -2508,7 +2524,7 @@ fn draw_channel_header(
                     "channel settings",
                     "Rename, move or mute this channel",
                     t,
-                    )
+                )
                 .clicked()
             {
                 state.begin_channel_settings(channel_id);
@@ -2548,7 +2564,7 @@ fn draw_thread_header(
                     "close",
                     "Close the thread and return to the parent channel",
                     t,
-                    );
+                );
                 if close.clicked() {
                     actions.push(Action::SelectChannel {
                         guild_id: thread.channel.guild_id,
@@ -10369,7 +10385,6 @@ mod tests {
 
     fn stats(transport: &str, rtt_ms: u32, packets_lost: i64, relayed: bool) -> VoiceAudioStats {
         VoiceAudioStats {
-            bands: [0.0; 12],
             backend: "pipewire".to_string(),
             captured: 480,
             packets: 24,

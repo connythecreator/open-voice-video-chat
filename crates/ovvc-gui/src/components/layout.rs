@@ -55,9 +55,7 @@ pub fn observe(ctx: &Context) {
 
 /// The current layout generation.
 pub fn epoch(ctx: &Context) -> Epoch {
-    Epoch(
-        ctx.data(|data| data.get_temp::<u64>(epoch_id()).unwrap_or(0)),
-    )
+    Epoch(ctx.data(|data| data.get_temp::<u64>(epoch_id()).unwrap_or(0)))
 }
 
 /// Return the cached layout for `id`, computing it only when the epoch or the
@@ -77,7 +75,8 @@ pub fn cached<T: Clone + Send + Sync + 'static>(
     let key = hasher.finish();
     let epoch = epoch(ui.ctx()).value();
     let slot = id.with("layout.cache");
-    if let Some((cached_epoch, cached_key, value)) = ui.data(|data| data.get_temp::<(u64, u64, T)>(slot))
+    if let Some((cached_epoch, cached_key, value)) =
+        ui.data(|data| data.get_temp::<(u64, u64, T)>(slot))
         && cached_epoch == epoch
         && cached_key == key
     {
@@ -133,9 +132,15 @@ mod tests {
         };
         draw(&ctx, egui::RawInput::default());
         let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::PointerMoved(egui::pos2(4.0, 4.0)));
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(4.0, 4.0)));
         draw(&ctx, input);
-        assert_eq!(count.get(), 2, "an input event did not invalidate the layout");
+        assert_eq!(
+            count.get(),
+            2,
+            "an input event did not invalidate the layout"
+        );
     }
 
     #[test]

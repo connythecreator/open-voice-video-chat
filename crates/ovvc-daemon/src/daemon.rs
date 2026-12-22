@@ -5202,7 +5202,6 @@ impl Daemon {
             allowed_profiles: stats.allowed_profiles,
             downlink_profile: stats.downlink_profile,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
-            bands: [0.0; ovvc_media::VOICE_SPECTRUM_BANDS],
             key_confirmed,
         };
         {

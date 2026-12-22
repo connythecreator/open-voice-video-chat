@@ -383,7 +383,6 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
     state.voice.muted = true;
     state.voice.push_to_talk = true;
     state.voice.audio = Some(VoiceAudioStats {
-        bands: [0.0; 12],
         backend: "pipewire".to_string(),
         captured: 480,
         packets: 24,
@@ -1440,9 +1439,7 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
         "invite should explain the remote path: {texts:?}"
     );
     assert!(
-        harness
-            .query_by_label("join a friend instead")
-            .is_some(),
+        harness.query_by_label("join a friend instead").is_some(),
         "invite should offer the join path"
     );
 }
@@ -2874,7 +2871,6 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
     state.voice.guild = state.selected_guild;
     state.voice.channel = Some(voice_id);
     state.voice.audio = Some(VoiceAudioStats {
-        bands: [0.0; 12],
         backend: "pipewire".to_string(),
         captured: 480,
         packets: 24,
@@ -3010,7 +3006,6 @@ fn voice_settings_state() -> AppState {
     ];
     state.video_options = Some(VideoOptions::default());
     state.voice.audio = Some(VoiceAudioStats {
-        bands: [0.0; 12],
         backend: "null".to_string(),
         captured: 0,
         packets: 0,
@@ -4155,11 +4150,7 @@ fn the_utility_screens_match_the_design() {
     }
 
     let empty = parity_visible_texts(connected_state());
-    for expected in [
-        "welcome to ovvc",
-        "start a commune",
-        "join a friend",
-    ] {
+    for expected in ["welcome to ovvc", "start a commune", "join a friend"] {
         assert!(
             empty.iter().any(|text| text.contains(expected)),
             "the empty state is missing {expected:?}: {empty:?}"
@@ -5413,13 +5404,7 @@ fn the_thread_panel_renders_at_both_minimum_sizes() {
         let mut harness = harness_with(thread_open_state(), size);
         harness.run();
         let texts = visible_texts(&harness);
-        for expected in [
-            "follow-up",
-            "in #general",
-            "re <Ada>",
-            "close",
-            "send",
-        ] {
+        for expected in ["follow-up", "in #general", "re <Ada>", "close", "send"] {
             assert!(
                 texts.iter().any(|text| text.contains(expected)),
                 "the thread panel is missing {expected:?} at {size:?}: {texts:?}"
