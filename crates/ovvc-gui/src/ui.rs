@@ -7,6 +7,7 @@
 //! prompt, and a status bar along the bottom. All colours come from the
 //! [`theme::Palette`] installed for the context.
 
+use crate::components;
 use crate::widgets::{
     Icon, Tone, bordered_button, bracket_button, field_frame, focus_ring, icon_button,
     icon_button_colored, icon_button_enabled, icon_text_button, option_button, primary_button,
@@ -415,17 +416,31 @@ fn draw_top_bar(
                         });
                     }
                     ui.label(RichText::new("find:").size(m::TYPE_LABEL).color(t.muted));
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("[dms]").size(m::TYPE_SMALL).color(t.muted),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("Open direct messages")
-                        .clicked()
+                    if components::icon_action(
+                        ui,
+                        Icon::Dm,
+                        "direct messages",
+                        "Open direct messages",
+                        true,
+                        t,
+                    )
+                    .clicked()
                     {
                         actions.push(Action::OpenDmWindow);
+                    }
+                    // The peer map is a main-page view, not a settings
+                    // sub-page: it belongs beside the other top-bar controls.
+                    if components::icon_action(
+                        ui,
+                        Icon::Network,
+                        "network map",
+                        "Show the peer map",
+                        true,
+                        t,
+                    )
+                    .clicked()
+                    {
+                        state.screen = ScreenView::NetworkMap;
                     }
                 });
             });
@@ -1046,26 +1061,31 @@ fn draw_member_panel(
         )
         .show(ui, |ui| {
             if !expanded {
-                // The expand control is inert at a narrow width because the
-                // rail is being auto-collapsed, so do not offer a dead button.
-                if !narrow
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("[M]").size(m::TYPE_SMALL).color(t.muted),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("open the member panel")
-                        .clicked()
-                {
-                    state.show_members = true;
-                }
-                ui.label(
-                    RichText::new(format!("m\n{}", state.members.len()))
-                        .size(m::TYPE_MICRO)
-                        .color(t.muted),
-                );
+                // The collapsed rail keeps a real, framed control and a count
+                // on one line. The old `[M]` label followed by a vertical `m`
+                // rendered as a smeared stack at this width.
+                ui.vertical_centered(|ui| {
+                    let response = components::icon_action(
+                        ui,
+                        Icon::Members,
+                        "members",
+                        if narrow {
+                            "widen the window to open the member panel"
+                        } else {
+                            "open the member panel"
+                        },
+                        !narrow,
+                        t,
+                    );
+                    if response.clicked() {
+                        state.show_members = true;
+                    }
+                    ui.label(
+                        RichText::new(state.members.len().to_string())
+                            .size(m::TYPE_MICRO)
+                            .color(t.muted),
+                    );
+                });
                 return;
             }
 
@@ -1077,13 +1097,15 @@ fn draw_member_panel(
             // the only participant count on the screen.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("[M]").size(m::TYPE_SMALL).color(t.muted))
-                            .frame(false),
-                    )
-                    .on_hover_text("collapse the member panel")
-                    .clicked()
+                if components::icon_action(
+                    ui,
+                    Icon::Members,
+                    "members",
+                    "collapse the member panel",
+                    true,
+                    t,
+                )
+                .clicked()
                 {
                     state.show_members = false;
                 }
@@ -3046,7 +3068,11 @@ fn message_control_band(
     let row_id = message_row_focus_id(message.event_id);
     let hovered = ui.ctx().rect_contains_pointer(ui.layer_id(), row_rect);
     let focused = ui.memory(|memory| memory.has_focus(row_id));
-    if !(hovered || focused || band_holds_focus(ui.ctx(), message.event_id)) {
+    // A menu opened from this band outlives the pointer leaving the row. While
+    // any popup is open, keep every band's controls alive so the popup's owner
+    // is rebuilt each frame; only the hovered or focused row paints its strip.
+    let menu_open = egui::Popup::is_any_open(ui.ctx());
+    if !(hovered || focused || band_holds_focus(ui.ctx(), message.event_id) || menu_open) {
         return;
     }
     if focused && ui.input(|input| input.key_pressed(egui::Key::F10) && input.modifiers.shift) {
@@ -3054,8 +3080,10 @@ fn message_control_band(
         egui::Popup::open_id(ui.ctx(), row_id.with("popup"));
     }
 
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
+    if hovered || focused {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, t.hover);
+    }
 
     let inner = rect.shrink2(egui::vec2(6.0, 0.0));
     let mut band = ui.new_child(
@@ -3066,8 +3094,19 @@ fn message_control_band(
     band.spacing_mut().item_spacing.x = 8.0;
     let mut control_ids = Vec::new();
 
+    let react_menu = row_id.with("react-menu");
+    let more_menu = row_id.with("more-menu");
+
     if !message.deleted {
-        let reply = icon_text_button(&mut band, "<", "reply", "Reply to this message", t);
+        let reply = components::band_button(
+            &mut band,
+            Icon::Reply,
+            "Reply to this message",
+            "Reply to this message",
+            true,
+            "",
+            t,
+        );
         control_ids.push(reply.id);
         if reply.clicked() {
             actions.push(Action::Reply {
@@ -3084,9 +3123,10 @@ fn message_control_band(
         let reason = unavailable
             .clone()
             .unwrap_or_else(|| "Start a thread on this message".to_string());
-        let response = role_action_named(
+        let response = components::band_button(
             &mut band,
-            "[>] thread",
+            Icon::Thread,
+            "Create a thread on this message",
             "Create a thread on this message",
             unavailable.is_none(),
             &reason,
@@ -3103,14 +3143,21 @@ fn message_control_band(
     }
 
     if !message.deleted {
-        let react = egui::Button::new(
-            RichText::new("[+] react")
-                .size(m::TYPE_SMALL)
-                .color(t.muted),
-        )
-        .frame(false);
-        let (response, _) =
-            egui::containers::menu::MenuButton::from_button(react).ui(&mut band, |ui| {
+        let (response, _) = components::menu_button(
+            &mut band,
+            react_menu,
+            |ui| {
+                components::band_button(
+                    ui,
+                    Icon::React,
+                    "Add a reaction",
+                    "Add a reaction",
+                    true,
+                    "",
+                    t,
+                )
+            },
+            |ui| {
                 for (emoji, label) in [
                     ("\u{1f44d}", "+1"),
                     ("\u{1f602}", ":joy:"),
@@ -3120,7 +3167,17 @@ fn message_control_band(
                         .identity
                         .map(|author| message.reacted_by(emoji, author))
                         .unwrap_or(false);
-                    if ui.button(label).clicked() {
+                    if components::menu_item(
+                        ui,
+                        None,
+                        label,
+                        None,
+                        true,
+                        "React with this emoji",
+                        t,
+                    )
+                    .clicked()
+                    {
                         actions.push(Action::ToggleReaction {
                             guild_id,
                             target: message.event_id,
@@ -3130,48 +3187,112 @@ fn message_control_band(
                         ui.close();
                     }
                 }
-            });
+            },
+        );
         control_ids.push(response.id);
-        tooltip(response, "Add a reaction", t);
     }
 
-    let more = egui::Button::new(RichText::new("[=] more").size(m::TYPE_SMALL).color(t.muted))
-        .frame(false);
-    let (response, _) = egui::containers::menu::MenuButton::from_button(more).ui(&mut band, |ui| {
-        if !message.deleted && ui.button("[<] reply").clicked() {
-            actions.push(Action::Reply {
-                event_id: message.event_id,
-            });
-            ui.close();
-        }
-        if state.is_self(message.author) && !message.deleted {
-            if ui.button("[e] edit").clicked() {
-                actions.push(Action::BeginEdit {
+    let (response, _) = components::menu_button(
+        &mut band,
+        more_menu,
+        |ui| {
+            components::band_button(
+                ui,
+                Icon::More,
+                "More actions for this message",
+                "More actions for this message",
+                true,
+                "",
+                t,
+            )
+        },
+        |ui| {
+            if !message.deleted
+                && components::menu_item(
+                    ui,
+                    Some(Icon::Reply),
+                    "reply",
+                    None,
+                    true,
+                    "Reply to this message",
+                    t,
+                )
+                .clicked()
+            {
+                actions.push(Action::Reply {
                     event_id: message.event_id,
-                    body: message.body.clone(),
                 });
                 ui.close();
             }
-            if ui.button("[x] delete").clicked() {
-                actions.push(Action::DeleteMessage {
-                    guild_id,
-                    target: message.event_id,
-                });
+            if state.is_self(message.author) && !message.deleted {
+                if components::menu_item(
+                    ui,
+                    Some(Icon::Edit),
+                    "edit",
+                    None,
+                    true,
+                    "Edit this message",
+                    t,
+                )
+                .clicked()
+                {
+                    actions.push(Action::BeginEdit {
+                        event_id: message.event_id,
+                        body: message.body.clone(),
+                    });
+                    ui.close();
+                }
+                if components::menu_item(
+                    ui,
+                    Some(Icon::Delete),
+                    "delete",
+                    None,
+                    true,
+                    "Delete this message",
+                    t,
+                )
+                .clicked()
+                {
+                    actions.push(Action::DeleteMessage {
+                        guild_id,
+                        target: message.event_id,
+                    });
+                    ui.close();
+                }
+            }
+            if components::menu_item(
+                ui,
+                Some(Icon::Copy),
+                "copy id",
+                None,
+                true,
+                "Copy the event id",
+                t,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(message.event_id.to_string());
                 ui.close();
             }
-        }
-        if ui.button("[c] copy id").clicked() {
-            ui.ctx().copy_text(message.event_id.to_string());
-            ui.close();
-        }
-        if !message.deleted && ui.button("[c] copy text").clicked() {
-            // Copy the message as it was written, before Markdown rendering.
-            ui.ctx().copy_text(message.body.clone());
-            ui.close();
-        }
-    });
+            if !message.deleted
+                && components::menu_item(
+                    ui,
+                    Some(Icon::Copy),
+                    "copy text",
+                    None,
+                    true,
+                    "Copy the message text",
+                    t,
+                )
+                .clicked()
+            {
+                // Copy the message as it was written, before Markdown rendering.
+                ui.ctx().copy_text(message.body.clone());
+                ui.close();
+            }
+        },
+    );
     control_ids.push(response.id);
-    tooltip(response, "More actions for this message", t);
 
     // Remember this frame's controls so a control that still holds keyboard
     // focus keeps the band visible after the row loses focus.
@@ -8967,7 +9088,16 @@ fn advanced_links_group(
     row_divider(ui, t);
 
     settings_label(ui, "network map", Some("simple"), t);
-    if icon_button(ui, Icon::Network, "network map", "Show the peer map", t).clicked() {
+    if components::icon_action(
+        ui,
+        Icon::Network,
+        "network map",
+        "Show the peer map",
+        true,
+        t,
+    )
+    .clicked()
+    {
         state.screen = ScreenView::NetworkMap;
     }
     ui.label(

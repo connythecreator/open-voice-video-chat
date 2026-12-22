@@ -680,7 +680,19 @@ impl App {
 
     fn handle_startup_action(&mut self, action: StartupAction, ctx: &egui::Context, now: Instant) {
         match action {
-            StartupAction::ToggleDetails => self.startup.toggle_details(),
+            StartupAction::ToggleDetails => {
+                self.startup.toggle_details();
+                // The compact gate is 380x244: the stage list and the log
+                // cannot both fit, and forcing the log into the footer is what
+                // produced the overlapped buttons. Open a taller surface while
+                // the details are showing, then return to the compact gate.
+                let height = if self.startup.details_open() {
+                    420.0
+                } else {
+                    244.0
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, height)));
+            }
             StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
             StartupAction::Retry => {
                 self.startup.retry(self.startup.plugins(), now);
@@ -1241,7 +1253,12 @@ impl App {
         // image blob once and let the draw pass decode it.
         let members = self.state.members.clone();
         for member in members {
-            if self.avatar_profiles_requested.insert(member.author) {
+            // Opening a profile already requests this member's record. Do not
+            // send the avatar request for the same author in the same frame;
+            // the next frame retries it once the profile request has settled.
+            let profile_in_flight =
+                self.state.profile_author == Some(member.author) && self.state.profile_loading;
+            if !profile_in_flight && self.avatar_profiles_requested.insert(member.author) {
                 self.bridge.send(
                     Op::GetMember {
                         guild_id,

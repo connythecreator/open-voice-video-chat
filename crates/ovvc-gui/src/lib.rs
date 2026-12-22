@@ -17,6 +17,8 @@ pub mod state;
 pub mod app;
 #[cfg(feature = "ui")]
 pub mod bridge;
+#[cfg(feature = "ui")]
+pub mod components;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 #[cfg(feature = "ui")]

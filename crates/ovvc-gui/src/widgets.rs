@@ -212,6 +212,8 @@ pub enum Icon {
     Join,
     Reply,
     Thread,
+    More,
+    Dm,
     Send,
     Next,
     Back,
@@ -436,6 +438,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             line((3.0, 7.0), (9.0, 7.0));
             line((3.0, 10.0), (11.0, 10.0));
             line((9.0, 7.0), (12.0, 7.0));
+        }
+        Icon::More => {
+            fill_dot(3.0, 7.0, 0.9);
+            fill_dot(7.0, 7.0, 0.9);
+            fill_dot(11.0, 7.0, 0.9);
+        }
+        Icon::Dm => {
+            boxit((2.0, 3.0), (12.0, 10.0));
+            line((5.0, 10.0), (4.0, 12.0));
+            line((4.0, 12.0), (8.0, 10.0));
         }
         Icon::Send => {
             line((2.0, 7.0), (12.0, 7.0));

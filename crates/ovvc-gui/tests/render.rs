@@ -1109,14 +1109,17 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
         harness.query_by_label("settings").is_some(),
         "no settings control"
     );
-    assert!(harness.query_by_label("[M]").is_some(), "no members toggle");
-    harness.query_by_label("[M]").expect("[M]").click();
+    assert!(
+        harness.query_by_label("members").is_some(),
+        "no members toggle"
+    );
+    harness.query_by_label("members").expect("members").click();
     harness.run();
     assert!(!harness.state().show_members);
     // The collapsed rail keeps `[M]`, so the panel can be reopened without a
     // second top-bar control.
-    assert!(harness.query_by_label("[M]").is_some());
-    harness.query_by_label("[M]").expect("[M]").click();
+    assert!(harness.query_by_label("members").is_some());
+    harness.query_by_label("members").expect("members").click();
     harness.run();
     assert!(harness.state().show_members);
 
@@ -2022,7 +2025,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         // At rest the band is absent: no fill, no border and, most importantly,
         // no controls in the accessibility tree.
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_none(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_none(),
             "the action band must be absent at rest at {size:?}"
         );
 
@@ -2042,13 +2048,13 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         let first = harness
-            .query_all_by_label("[<] reply")
+            .query_all_by_label("Reply to this message")
             .next()
             .unwrap_or_else(|| panic!("the band did not appear on hover at {size:?}"))
             .rect();
         assert!(
             !harness
-                .query_all_by_label("[<] reply")
+                .query_all_by_label("Reply to this message")
                 .next()
                 .expect("reply control")
                 .accesskit_node()
@@ -2060,7 +2066,7 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         for frame in 0..6 {
             harness.step();
             let reply = harness
-                .query_all_by_label("[<] reply")
+                .query_all_by_label("Reply to this message")
                 .next()
                 .unwrap_or_else(|| panic!("the band vanished on frame {frame} at {size:?}"));
             assert_eq!(reply.rect(), first, "the band moved on frame {frame}");
@@ -2083,7 +2089,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_none(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_none(),
             "the band must hide when the pointer leaves the row at {size:?}"
         );
 
@@ -2094,7 +2103,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_some(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_some(),
             "keyboard focus must reveal the band at {size:?}"
         );
         harness
@@ -2146,7 +2158,7 @@ fn the_top_bar_reads_dms_find_then_the_field_at_280() {
         let mut harness = harness_with(populated_state(), size);
         harness.run();
         let dms = harness
-            .query_by_label("[dms]")
+            .query_by_label("direct messages")
             .expect("the direct-message entry")
             .rect();
         let find = harness
@@ -3944,7 +3956,7 @@ fn the_plugins_tab_is_present_with_the_feature() {
 #[test]
 fn the_main_chat_matches_the_design() {
     let texts = parity_visible_texts(populated_state());
-    for expected in ["[dms]", "find:", "1 peer", "@Conleth", "[>] send"] {
+    for expected in ["find:", "1 peer", "@Conleth", "[>] send"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the main chat is missing {expected:?}: {texts:?}"
@@ -4518,15 +4530,20 @@ fn the_commune_has_a_dms_entry_and_no_dm_rows() {
         }])),
     );
 
-    let texts = parity_visible_texts(state);
-    assert!(
-        texts.iter().any(|text| text.contains("[dms]")),
-        "the commune top bar has no [dms] entry: {texts:?}"
-    );
-    assert!(
-        !texts.iter().any(|text| text.contains("direct messages")),
-        "the commune sidebar still has a direct messages section: {texts:?}"
-    );
+    let mut harness = parity_harness(state);
+    harness.run();
+    let texts = visible_texts(&harness);
+    {
+        use egui_kittest::kittest::Queryable;
+        let entry = harness
+            .query_by_label("direct messages")
+            .expect("the commune top bar has no direct-messages action")
+            .rect();
+        assert!(
+            entry.left() > 216.0,
+            "the direct-messages entry is in the sidebar, not the top bar: {entry:?}"
+        );
+    }
     assert!(
         !texts.iter().any(|text| text.contains("dm @")),
         "the commune sidebar still has a DM row: {texts:?}"
@@ -4691,7 +4708,7 @@ fn the_dm_page_replaces_the_commune_in_the_main_window() {
         "the dm page did not replace the commune: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|text| text.contains("[dms]")),
+        !texts.iter().any(|text| text.contains("direct messages")),
         "the commune chrome is still drawn behind the dm page: {texts:?}"
     );
 }
@@ -4959,7 +4976,7 @@ fn the_dms_entry_opens_the_friends_home_in_one_action() {
     let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[dms]")
+        .query_by_label("direct messages")
         .expect("the main window has no DM entry")
         .click();
     harness.run();

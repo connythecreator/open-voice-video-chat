@@ -2230,16 +2230,17 @@ fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
 
     let texts = run.visible_texts();
     let entry = run
-        .node_with_label("[dms]")
+        .node_with_label("direct messages")
         .unwrap_or_else(|| panic!("the [dms] entry; text: {texts:?}"));
     assert!(
         entry.rect.right() <= 1180.0,
-        "the [dms] entry was not in the top bar: {:?}",
+        "the direct-messages entry was not in the top bar: {:?}",
         entry.rect
     );
     assert!(
-        !texts.iter().any(|text| text == "direct messages"),
-        "the commune sidebar still has a direct messages section: {texts:?}"
+        entry.rect.left() > 216.0,
+        "the direct-messages entry is in the sidebar, not the top bar: {:?}",
+        entry.rect
     );
     assert!(
         !texts.iter().any(|text| text == "direct message with Ada"),
@@ -2254,7 +2255,7 @@ fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
         channel.rect
     );
 
-    run.click_label_or_fail("[dms]");
+    run.click_label_or_fail("direct messages");
     assert!(
         run.state().dm.open,
         "the [dms] entry did not open the window"

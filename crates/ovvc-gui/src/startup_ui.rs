@@ -75,6 +75,11 @@ pub fn draw(
             if startup.details_open() {
                 let pane_height = log_height(height, phase);
                 let top = full.min.y + log_top(phase);
+                if pane_height < 32.0 {
+                    // No room above the footer; the details toggle grows the
+                    // window, so this only happens if the user shrinks it.
+                    return;
+                }
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(Rect::from_min_size(
@@ -123,7 +128,7 @@ pub fn log_top(phase: Phase) -> f32 {
 /// The scroll-area height that leaves the log pane's 12px frame margins and
 /// the footer band free. This is the inner height `log_pane` is given.
 pub fn log_height(height: f32, phase: Phase) -> f32 {
-    (height - 40.0 - log_top(phase) - 24.0).max(56.0)
+    (height - 40.0 - log_top(phase) - 24.0).max(0.0)
 }
 
 fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palette) {
