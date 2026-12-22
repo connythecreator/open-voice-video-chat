@@ -5190,6 +5190,7 @@ impl Daemon {
             latency_ms: stats.latency_ms,
             peak: stats.peak,
             rms: stats.rms,
+            bands: stats.bands,
             transport,
             rtt_ms,
             packets_lost,

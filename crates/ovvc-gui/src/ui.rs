@@ -24,7 +24,7 @@ use ovvc_core::{
 use ovvc_frontend::{Presence, format_date, reaction_label};
 use ovvc_ipc::{
     AudioDeviceDto, CAP_COMMUNE_DELETE, FriendState, PolicyView, PresencePolicy, RequestPolicy,
-    SearchHit, VoiceAudioStats,
+    SearchHit, VOICE_SPECTRUM_BANDS, VoiceAudioStats,
 };
 
 use crate::markdown;
@@ -2284,8 +2284,8 @@ pub(crate) fn draw_call_stage(
         // The speaking indicator is a vertical spectrum rising from the base of
         // the tile; the caption sits at the top so the bars have the base clear.
         if member.state.speaking {
-            let time = ui.input(|input| input.time);
-            let energy = if state.identity == Some(member.author) {
+            let local = state.identity == Some(member.author);
+            let energy = if local {
                 state
                     .voice
                     .audio
@@ -2295,7 +2295,15 @@ pub(crate) fn draw_call_stage(
             } else {
                 0.5
             };
-            draw_speaking_spectrum(&painter, rect, energy, time, t);
+            // The local member's bars come from the engine's FFT of their own
+            // microphone. A remote member's capture is not on this machine,
+            // so that tile keeps a level-driven fallback for now.
+            let bands = if local {
+                state.voice.audio.as_ref().map(|audio| audio.bands)
+            } else {
+                None
+            };
+            draw_speaking_spectrum(&painter, rect, energy, bands.as_ref(), t);
         }
         let caption = elide(&caption, (((tile_w - 12.0) / 7.0) as usize).max(8));
         painter.text(
@@ -2319,41 +2327,70 @@ pub(crate) fn draw_call_stage(
     }
 }
 
+/// The height of each bar for a set of spectrum bands.
+///
+/// This is the whole indicator: the bars are a pure function of the bands the
+/// audio engine produced, so a frame with no new audio draws exactly the same
+/// heights as the frame before it. There is no clock and no ripple here.
+fn spectrum_bar_heights(
+    bands: &[f32; VOICE_SPECTRUM_BANDS],
+    max_height: f32,
+) -> [f32; VOICE_SPECTRUM_BANDS] {
+    let mut heights = [0.0; VOICE_SPECTRUM_BANDS];
+    for (height, band) in heights.iter_mut().zip(bands.iter()) {
+        *height = max_height.max(0.0) * band.clamp(0.0, 1.0);
+    }
+    heights
+}
+
+/// A level-driven fallback for a member whose capture is not on this machine.
+///
+/// It has a fixed speech-shaped envelope and is scaled by the one scalar
+/// level the daemon reports. It deliberately has no time term, so it cannot
+/// animate without new data.
+fn fallback_bands(energy: f32) -> [f32; VOICE_SPECTRUM_BANDS] {
+    let level = energy.clamp(0.0, 1.0);
+    let mut bands = [0.0; VOICE_SPECTRUM_BANDS];
+    for (index, band) in bands.iter_mut().enumerate() {
+        let position = index as f32 / (VOICE_SPECTRUM_BANDS - 1) as f32;
+        let envelope = 0.35 + 0.65 * (1.0 - (position - 0.30).abs() * 1.5).clamp(0.0, 1.0);
+        *band = level * envelope;
+    }
+    bands
+}
+
 /// Draw the speaking indicator: a vertical spectrum of bars rising from the
 /// base of a participant tile.
 ///
-/// `energy` is the call's current level in `0.0..=1.0`; it scales the bars so a
-/// louder speaker reads taller. A slow ripple and an envelope give the row the
-/// shape of an FFT rather than a flat meter. The bars are clipped to the tile,
-/// so they never spill over the caption or the neighbouring tile.
+/// `bands` are the local microphone's smoothed FFT bands. When they are
+/// absent, `energy` scales the fallback envelope instead. The bars are clipped
+/// to the tile, so they never spill over the caption or a neighbouring tile.
 fn draw_speaking_spectrum(
     painter: &egui::Painter,
     rect: egui::Rect,
     energy: f32,
-    time: f64,
+    bands: Option<&[f32; VOICE_SPECTRUM_BANDS]>,
     t: &theme::Palette,
 ) {
-    const BARS: usize = 26;
     const GAP: f32 = 3.0;
     const INSET: f32 = 8.0;
 
-    let span = (rect.width() - INSET * 2.0).max(0.0);
-    let bar_w = ((span - GAP * (BARS as f32 - 1.0)) / BARS as f32).max(1.0);
     let base = rect.bottom() - 2.0;
     let max_h = (rect.height() * 0.46).max(8.0);
-    let level = energy.clamp(0.0, 1.0);
-    // Even a quiet speaker keeps a visible baseline so the card reads as
-    // "this person is talking", not as a dead meter.
-    let gain = 0.40 + 0.60 * level;
+    let levels = match bands {
+        Some(bands) => *bands,
+        None => fallback_bands(energy),
+    };
+    let heights = spectrum_bar_heights(&levels, max_h);
+    let span = (rect.width() - INSET * 2.0).max(0.0);
+    let bar_w =
+        ((span - GAP * (VOICE_SPECTRUM_BANDS as f32 - 1.0)) / VOICE_SPECTRUM_BANDS as f32).max(1.0);
     let clipped = painter.with_clip_rect(rect.shrink(1.0));
-    for index in 0..BARS {
+    for (index, height) in heights.iter().enumerate() {
         let x = rect.left() + INSET + index as f32 * (bar_w + GAP);
-        let u = index as f32 / (BARS - 1) as f32;
-        // A soft peak left of centre, falling toward the edges.
-        let envelope = 0.30 + 0.70 * (1.0 - ((u - 0.32).abs() * 1.7)).clamp(0.0, 1.0);
-        let phase = time as f32 * 6.0 + index as f32 * 0.9;
-        let ripple = (0.30 + 0.45 * phase.sin().abs() + 0.25 * (phase * 1.7).sin().abs()).min(1.0);
-        let height = (max_h * gain * envelope * ripple).max(2.0);
+        // A one-pixel floor keeps a silent band readable as a bar rather than
+        // a gap, without inventing motion.
+        let height = height.max(1.0);
         let bar =
             egui::Rect::from_min_max(egui::pos2(x, base - height), egui::pos2(x + bar_w, base));
         clipped.rect_filled(bar, egui::CornerRadius::ZERO, t.green);
@@ -10357,7 +10394,47 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         }
+    }
+
+    #[test]
+    fn spectrum_bars_follow_the_bands_and_hold_between_frames() {
+        let mut bands = [0.0; VOICE_SPECTRUM_BANDS];
+        for (index, level) in [0.15, 0.5, 0.9].into_iter().enumerate() {
+            bands[index * 4] = level;
+        }
+        let heights = spectrum_bar_heights(&bands, 40.0);
+        for index in [0, 4, 8] {
+            assert!(
+                heights[index] > 0.0,
+                "band {index} produced no bar: {heights:?}"
+            );
+        }
+        for index in [1, 2, 3, 5, 6, 7, 9, 10, 11] {
+            assert_eq!(heights[index], 0.0, "silent band {index} must stay flat");
+        }
+        // A frame with no new audio repeats the bands, so the picture is
+        // identical rather than animated by a clock.
+        assert_eq!(spectrum_bar_heights(&bands, 40.0), heights);
+
+        let silence = [0.0; VOICE_SPECTRUM_BANDS];
+        assert!(
+            spectrum_bar_heights(&silence, 40.0)
+                .iter()
+                .all(|height| *height == 0.0)
+        );
+    }
+
+    #[test]
+    fn the_scalar_fallback_is_level_driven_and_never_animates() {
+        let quiet = fallback_bands(0.2);
+        let loud = fallback_bands(0.8);
+        for (quiet, loud) in quiet.iter().zip(loud.iter()) {
+            assert!(*quiet > 0.0);
+            assert!(loud > quiet, "a louder level must raise every bar");
+        }
+        assert_eq!(fallback_bands(0.2), quiet);
     }
 
     #[test]

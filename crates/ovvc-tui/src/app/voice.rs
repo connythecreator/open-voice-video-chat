@@ -29,7 +29,7 @@ pub struct VoiceUi {
     /// The call the user is in, when joined.
     pub snapshot: Option<VoiceSnapshot>,
     /// The daemon's audio counters for the local member's call. The daemon
-    /// samples them once a second while its audio service runs, so this is
+    /// samples them ten times a second while its audio service runs, so this is
     /// `None` before the first sample and after the service stops.
     pub audio: Option<VoiceAudioStats>,
     /// The latest snapshot per channel in the selected guild. Sidebar counts
@@ -775,6 +775,7 @@ mod tests {
     use super::*;
     use ovvc_client::Client;
     use ovvc_control::{CallTopology, NegotiatedCodec, ProfileSet, VoiceMember, VoiceProfile};
+    use ovvc_ipc::VOICE_SPECTRUM_BANDS;
     use ovvc_media::CallId;
 
     fn author(byte: u8) -> AuthorId {
@@ -1023,6 +1024,7 @@ mod tests {
             downlink_profile: Some(VoiceProfile::Standard),
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         };
         assert_eq!(
             status_line(&negotiated, Some(&audio), "standup", true, false, false),
@@ -1075,6 +1077,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1132,6 +1135,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         };
         let line = status_line(
             &snapshot_with(None),
@@ -1221,6 +1225,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         });
         (dir, client, app)
     }
@@ -1341,6 +1346,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         });
 
         // Wide enough for the status bar to carry the call, media quality and
@@ -1415,6 +1421,7 @@ mod tests {
                 downlink_profile: None,
                 media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
                 key_confirmed: true,
+                bands: [0.0; VOICE_SPECTRUM_BANDS],
             }),
             ..VoiceUi::default()
         };

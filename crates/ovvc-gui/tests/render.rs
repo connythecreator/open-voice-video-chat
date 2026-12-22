@@ -35,7 +35,8 @@ use ovvc_gui::state::{
 };
 use ovvc_ipc::{
     CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, FriendEntry, FriendState, IpcError,
-    PeerSnapshot, Reply, SearchHit, VideoOptions, VideoSourceKind, VoiceAudioStats,
+    PeerSnapshot, Reply, SearchHit, VOICE_SPECTRUM_BANDS, VideoOptions, VideoSourceKind,
+    VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
@@ -407,6 +408,7 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         downlink_profile: Some(VoiceProfile::Standard),
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
@@ -2897,6 +2899,7 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
         downlink_profile: None,
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     let local = me().author_id();
     let peer = other().author_id();
@@ -3032,6 +3035,7 @@ fn voice_settings_state() -> AppState {
         downlink_profile: None,
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     state
 }

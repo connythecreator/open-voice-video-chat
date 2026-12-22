@@ -604,6 +604,7 @@ async fn a_stale_stats_event_does_not_overwrite_the_new_service() {
         latency_ms: 20,
         peak: 0,
         rms: 0.0,
+        bands: [0.0; ovvc_media::VOICE_SPECTRUM_BANDS],
         profile: ovvc_media::VoiceProfile::Standard,
         allowed_profiles: ovvc_media::ProfileSet::OPUS,
         downlink_profile: None,

@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use ovvc_core::AuthorId;
 use ovvc_core::MAX_MEDIA_PLAINTEXT_BYTES;
 use ovvc_media::MediaError;
+use ovvc_media::VOICE_SPECTRUM_BANDS;
 use ovvc_media::call::CallId;
 use ovvc_media::jitter::{JitterBuffer, JitterStats};
 use ovvc_media::level::{SpeakingDetector, frame_rms_db};
@@ -33,6 +34,7 @@ use ovvc_media::{ProfileSet, VoiceProfile, profile_from_toc};
 use crate::backend::{AudioBackend, BackendStats, EngineConfig, pipeline_gain};
 use crate::codec::{OpusCodec, OpusDecoder};
 use crate::error::{AudioError, Result};
+use crate::spectrum::SpectrumAnalyzer;
 
 /// The author [`AudioEngine::run_for`] uses for its simulated remote peer.
 const SIMULATED_PEER: AuthorId = AuthorId([0x77; 32]);
@@ -137,6 +139,9 @@ pub struct EngineStats {
     pub peak: i16,
     /// Root-mean-square level of every decoded sample seen.
     pub rms: f32,
+    /// Log-spaced bands of the local microphone in `0.0..=1.0`, lowest
+    /// frequency first, smoothed in the engine.
+    pub bands: [f32; VOICE_SPECTRUM_BANDS],
     /// Device underruns or overruns reported by the backend.
     pub backend_xruns: u64,
     /// The profile the microphone encoder currently targets.
@@ -220,6 +225,8 @@ pub struct AudioEngine {
     processed_frame: Vec<i16>,
     speaking: bool,
     detector: SpeakingDetector,
+    /// The local microphone's spectrum, updated once per captured frame.
+    spectrum: SpectrumAnalyzer,
     timestamps: u64,
     decode_errors: u64,
     bad_packets: u64,
@@ -257,6 +264,12 @@ impl AudioEngine {
                 .map_err(|error| AudioError::Config(error.to_string()))?;
         let profile = controller.current();
         let encoder = OpusCodec::new(config.sample_rate, config.frame_ms, profile)?;
+        let frame_samples = config.sample_rate as usize * usize::from(config.frame_ms) / 1_000;
+        let spectrum = SpectrumAnalyzer::new(
+            config.sample_rate,
+            usize::from(config.channels),
+            frame_samples,
+        );
 
         let mut backend = backend;
         backend.start(&config)?;
@@ -293,6 +306,7 @@ impl AudioEngine {
             processed_frame: Vec::new(),
             speaking: false,
             detector: SpeakingDetector::new(),
+            spectrum,
             timestamps: 0,
             decode_errors: 0,
             bad_packets: 0,
@@ -773,6 +787,16 @@ impl AudioEngine {
             return Ok(None);
         };
 
+        // The spectrum follows the microphone even when the input gate is
+        // closed, because the speaking flag a frontend draws can lag the gate.
+        // A muted microphone is flat, however, so the meter cannot claim the
+        // user is being heard.
+        if self.muted {
+            self.spectrum.decay();
+        } else {
+            self.spectrum.push_frame(&frame);
+        }
+
         if self.mic_test {
             // Loop the microphone back through the speaker without encoding or
             // sending it. The capture gain (and the master volume) is applied so
@@ -1086,6 +1110,7 @@ impl AudioEngine {
             } else {
                 (sum_squares / sample_count as f64).sqrt() as f32
             },
+            bands: self.spectrum.bands(),
             backend_xruns: backend.xruns,
             profile: self.profile,
             allowed_profiles: self.controller.allowed(),
@@ -1135,6 +1160,7 @@ impl AudioEngine {
             mixed_frames: self.mixed_frames,
             peak: 0,
             rms: 0.0,
+            bands: self.spectrum.bands(),
             backend_xruns: backend.xruns,
             profile: self.profile,
             allowed_profiles: self.controller.allowed(),
@@ -2026,5 +2052,38 @@ mod tests {
         let reports = engine.quality_reports();
         assert_eq!(reports[0].expected, 1);
         assert_eq!(reports[0].loss_permille, 0);
+    }
+
+    #[test]
+    fn captured_audio_reaches_the_stats_as_spectrum_bands() {
+        let mut engine = engine(NullBackend::with_tone(config(), 440.0));
+        for _ in 0..8 {
+            engine.pump_capture().expect("capture");
+        }
+        let bands = engine.stats().bands;
+        let (loudest, level) = bands
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .expect("bands");
+        assert!(*level > 0.2, "the 440 Hz tone must be visible: {bands:?}");
+        assert!(
+            (3..=5).contains(&loudest),
+            "440 Hz belongs in the low speech bands, got {loudest}: {bands:?}"
+        );
+    }
+
+    #[test]
+    fn a_muted_microphone_flattens_the_bands() {
+        let mut engine = engine(NullBackend::with_tone(config(), 440.0));
+        for _ in 0..8 {
+            engine.pump_capture().expect("capture");
+        }
+        assert!(engine.stats().bands.iter().any(|level| *level > 0.1));
+        engine.set_muted(true).expect("mute");
+        for _ in 0..120 {
+            engine.pump_capture().expect("capture");
+        }
+        assert_eq!(engine.stats().bands, [0.0; VOICE_SPECTRUM_BANDS]);
     }
 }
