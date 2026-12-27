@@ -14,7 +14,9 @@ use crate::widgets::{
     tooltip,
 };
 use egui::text::LayoutJob;
-use egui::{Align, Align2, Color32, FontFamily, FontId, RichText, Sense, Stroke, TextFormat};
+use egui::{
+    Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Sense, Stroke, TextFormat,
+};
 use ovvc_control::{PresenceStatus, VoiceMemberState, VoiceSnapshot, now_ms};
 use ovvc_core::{
     AuthorId, ChannelId, ChannelKind, ChannelView, ErrorClass, EventId, GuildId, GuildMeta,
@@ -790,19 +792,51 @@ pub(crate) fn draw_channel_sidebar(
                 Some(conversation) => format!("-- dm @{} --", state.dm_name(conversation)),
                 None => format!("-- {} --", guild_name.to_lowercase()),
             };
-            components::label(ui, RichText::new(heading).size(t.small).color(t.muted));
             let direct = state.selected_dm().is_some();
             // Invite and join no longer sit under the commune name. The guild
             // tabs keep them, and a direct conversation has no membership row.
-            components::space(ui, 2.0);
-            // Commune administration belongs with the commune, above the text
-            // and voice channels. Personal settings are a separate window and
-            // never appear in this nav.
-            if !direct && state.selected_guild.is_some() && commune_settings_row(ui, t).clicked() {
-                state.settings_tab = SettingsTab::Overview;
-                state.settings_search.clear();
-                state.screen = ScreenView::CommuneSettings;
-            }
+            components::row(ui, |ui| {
+                components::label(ui, RichText::new(heading).size(t.small).color(t.muted));
+                if direct || state.selected_guild.is_none() {
+                    return;
+                }
+                // Commune administration lives behind the header's menu. The
+                // board's sidebar carries channels only, so the settings row
+                // that used to sit above them is gone.
+                components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
+                    let _ = components::menu_button(
+                        ui,
+                        egui::Id::unique("ovvc.commune.menu"),
+                        |ui| {
+                            icon_button(
+                                ui,
+                                Icon::More,
+                                "commune",
+                                "Commune settings and administration",
+                                t,
+                            )
+                        },
+                        |ui| {
+                            if components::menu_item(
+                                ui,
+                                Some(Icon::Settings),
+                                "commune settings",
+                                None,
+                                true,
+                                "",
+                                t,
+                            )
+                            .clicked()
+                            {
+                                state.settings_tab = SettingsTab::Overview;
+                                state.settings_search.clear();
+                                state.screen = ScreenView::CommuneSettings;
+                                components::close_menu(ui);
+                            }
+                        },
+                    );
+                });
+            });
             components::space(ui, 2.0);
 
             // A channel this account may not view stays out of the sidebar,
@@ -830,6 +864,9 @@ pub(crate) fn draw_channel_sidebar(
                     }
                     // A thread is reached through its parent message or the
                     // thread list, never as a top-level sidebar channel.
+                    if !direct {
+                        sidebar_section(ui, "channels", t);
+                    }
                     for channel in channels
                         .iter()
                         .filter(|channel| channel.parent.is_none())
@@ -847,7 +884,7 @@ pub(crate) fn draw_channel_sidebar(
                         // above a category header and opens it up when the
                         // density preference is spacious.
                         components::space(ui, preferences::padding(ui.ctx()) * 0.5);
-                        section_header(ui, &category.name, t);
+                        sidebar_section(ui, &category.name, t);
                         let mut any = false;
                         for channel in channels
                             .iter()
@@ -877,7 +914,7 @@ pub(crate) fn draw_channel_sidebar(
                         // hides a control that works.
                         components::wrapped_row(ui, |ui| {
                             components::row_gap(ui, 4.0);
-                            if icon_button(ui, Icon::Add, "create channel", "Create a channel", t)
+                            if icon_button(ui, Icon::Add, "channel", "Create a channel", t)
                                 .clicked()
                             {
                                 state.dialog_input.clear();
@@ -885,7 +922,7 @@ pub(crate) fn draw_channel_sidebar(
                                 state.channel_parent = None;
                                 state.dialog = Dialog::CreateChannel;
                             }
-                            if icon_button(ui, Icon::Add, "create category", "Create a category", t)
+                            if icon_button(ui, Icon::Add, "category", "Create a category", t)
                                 .clicked()
                             {
                                 state.dialog_input.clear();
@@ -897,42 +934,16 @@ pub(crate) fn draw_channel_sidebar(
         });
 }
 
-/// The commune settings entry above the channel tree. It is a real icon and a
-/// full-width row, not a bracketed pseudo-accelerator.
-fn commune_settings_row(ui: &mut egui::Ui, t: &theme::Palette) -> egui::Response {
-    let row_height = m::INTERACT_H.max(preferences::row_height(ui.ctx()));
-    let (rect, response) = components::allocate_exact_size(
+/// A sidebar group heading. The board draws `channels` and `projects` as plain
+/// muted labels, not the accented, ruled section header the settings screens
+/// use, so the two styles stay separate.
+fn sidebar_section(ui: &mut egui::Ui, title: &str, t: &theme::Palette) {
+    components::label(
         ui,
-        egui::vec2(ui.available_width(), row_height),
-        Sense::click(),
+        RichText::new(title.to_lowercase())
+            .size(m::TYPE_SMALL)
+            .color(t.muted),
     );
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_role(egui::accesskit::Role::Button);
-        node.set_label("commune settings");
-    });
-    if ui.is_rect_visible(rect) {
-        let hover = ui.ctx().animate_bool_with_time(
-            response.id.with("hover"),
-            response.hovered(),
-            motion::select_time(ui.ctx()),
-        );
-        let fill = motion::blend(Color32::TRANSPARENT, t.hover, hover);
-        components::painter(ui).rect_filled(rect, egui::CornerRadius::ZERO, fill);
-        let icon = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 12.0, rect.center().y),
-            egui::vec2(14.0, 14.0),
-        );
-        crate::widgets::paint_icon(components::painter(ui), icon, Icon::Settings, t.muted);
-        components::painter(ui).text(
-            egui::pos2(rect.left() + 26.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            "commune settings",
-            FontId::monospace(m::TYPE_SMALL),
-            t.text,
-        );
-    }
-    focus_ring(ui, &response, t);
-    tooltip(response, "Commune settings: overview, roles and plugins", t)
 }
 
 fn channel_row(
@@ -986,7 +997,9 @@ fn channel_row(
         FontId::monospace(m::TYPE_READ),
         color,
     );
-    if unread > 0 {
+    // The selected channel's count is already in its header; the board does not
+    // repeat it on the row.
+    if unread > 0 && !selected {
         painter.text(
             rect.right_center() - egui::vec2(padding, 0.0),
             Align2::RIGHT_CENTER,

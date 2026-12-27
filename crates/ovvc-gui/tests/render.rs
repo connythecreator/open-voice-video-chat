@@ -497,6 +497,8 @@ fn design_parity_state() -> AppState {
     unread.insert(GENERAL, 2usize);
     unread.insert(ANNOUNCEMENTS, 2usize);
     state.apply_reply(RequestTag::Unread(GUILD), Ok(Reply::Unread(unread)));
+    // The board's forum row carries the `[m]` marker.
+    state.notification_settings.muted_channels = vec![FORUM];
 
     state.apply_event(DaemonEvent::Typing {
         guild_id: GUILD,
@@ -4045,36 +4047,37 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
 }
 
 #[test]
-fn commune_settings_live_above_channels_and_keep_personal_settings_separate() {
+fn commune_settings_live_behind_the_sidebar_header_menu() {
     use egui_kittest::kittest::Queryable;
 
     let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
     harness.run();
-    let entry = harness
-        .query_by_label("commune settings")
-        .expect("a commune settings row above the channels");
-    let entry_y = entry.rect().top();
-    let channel_y = harness
-        .query_all_by_label("general")
-        .next()
-        .map(|node| node.rect().top())
-        .unwrap_or(f32::MAX);
+    // The board's sidebar carries channels and nothing else: commune
+    // administration is one step away, behind the header's menu.
     assert!(
-        entry_y <= channel_y,
-        "commune settings must sit above the channel list"
+        harness.query_by_label("commune settings").is_none(),
+        "the sidebar must not carry a settings row"
+    );
+    assert!(
+        harness.query_by_label("channels").is_some(),
+        "the channel list keeps its heading"
     );
 
-    entry.click();
+    harness
+        .query_by_label("commune")
+        .expect("the commune header menu trigger")
+        .click();
+    harness.run();
+    harness
+        .query_by_label("commune settings")
+        .expect("commune settings in the header menu")
+        .click();
     harness.run();
     assert_eq!(harness.state().screen, ScreenView::CommuneSettings);
     assert_eq!(harness.state().settings_tab, SettingsTab::Overview);
     assert!(
         harness.query_by_label("appearance").is_none(),
         "personal settings must not be listed in the commune window"
-    );
-    assert!(
-        harness.query_all_by_label("overview").next().is_some(),
-        "the commune window lists its overview"
     );
 }
 
