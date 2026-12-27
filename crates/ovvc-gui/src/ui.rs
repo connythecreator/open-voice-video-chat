@@ -775,7 +775,9 @@ pub(crate) fn draw_channel_sidebar(
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(t.panel)
+                // The board separates the channel list from the message area
+                // with a rule, not a lighter fill: both are the chat background.
+                .fill(t.bg)
                 .stroke(Stroke::new(1.0, t.border))
                 .inner_margin(egui::Margin::symmetric(m::SIDEBAR_PAD_X, m::SIDEBAR_PAD_Y)),
         )
@@ -3757,7 +3759,9 @@ pub(crate) fn draw_composer(
     components::Panel::bottom("composer")
         .frame(
             egui::Frame::new()
-                .fill(t.bg)
+                // The board draws the composer on the panel tone, like the top
+                // bar; the input field inside it is the darker surface.
+                .fill(t.panel)
                 .stroke(Stroke::new(1.0, t.border))
                 .inner_margin(egui::Margin::symmetric(m::COMPOSER_PAD_X, m::COMPOSER_PAD_Y)),
         )
@@ -3906,11 +3910,6 @@ pub(crate) fn draw_composer(
                     submit_composer(state, actions);
                 }
             });
-            components::label(ui,
-                RichText::new("enter: send   shift+enter: newline")
-                    .size(m::TYPE_SMALL)
-                    .color(t.muted),
-            );
         });
 }
 

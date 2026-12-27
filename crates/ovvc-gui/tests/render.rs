@@ -293,6 +293,237 @@ fn populated_state() -> AppState {
     state
 }
 
+// --- The design board's own fixture -----------------------------------------
+//
+// `Screen / Main chat — shipped 1920x1080` draws specific copy: the commune
+// "late night devs", five channels in two groups, three members and three
+// messages carrying a reply, an edit, a mention and two reactions. A pixel
+// diff only measures chrome when the app draws the same content, so this state
+// mirrors the frame instead of `populated_state`.
+
+/// 2026-11-16 21:04 UTC: the board's date rule and its first message time.
+const DESIGN_TS: u64 = 1_794_863_040;
+
+const ANNOUNCEMENTS: ChannelId = ChannelId([21; 16]);
+const STANDUP: ChannelId = ChannelId([22; 16]);
+const FORUM: ChannelId = ChannelId([23; 16]);
+const BUILD: ChannelId = ChannelId([24; 16]);
+const PROJECTS: ChannelId = ChannelId([25; 16]);
+const STUDIO: GuildId = GuildId([26; 32]);
+const FIELD_NOTES: GuildId = GuildId([27; 32]);
+
+fn design_event(author: &Identity, seq: u64, at: u64, kind: EventKind) -> SignedEvent {
+    author
+        .sign_body(EventBody {
+            version: 2,
+            guild_id: GUILD,
+            channel_id: Some(GENERAL),
+            author: author.author_id(),
+            seq,
+            lamport: seq,
+            timestamp: at,
+            prev: None,
+            kind,
+        })
+        .expect("sign the design fixture event")
+}
+
+fn design_channel(
+    id: ChannelId,
+    name: &str,
+    kind: ChannelKind,
+    parent: Option<ChannelId>,
+) -> ovvc_core::ChannelView {
+    ovvc_core::ChannelView {
+        id,
+        guild_id: GUILD,
+        name: name.to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_000,
+        kind,
+        parent,
+    }
+}
+
+fn design_peer(identity: &Identity, name: &str) -> PeerSnapshot {
+    PeerSnapshot {
+        peer: format!("12D3KooW{name}"),
+        author: Some(identity.author_id()),
+        connected: true,
+        addresses: vec!["/ip4/198.51.100.2/udp/4001/quic-v1".to_string()],
+    }
+}
+
+fn design_parity_state() -> AppState {
+    let mut state = connected_state();
+    state.apply_reply(
+        RequestTag::Guilds,
+        Ok(Reply::Guilds(vec![
+            GuildMeta {
+                id: GUILD,
+                name: "late night devs".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+            GuildMeta {
+                id: STUDIO,
+                name: "studio".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+            GuildMeta {
+                id: FIELD_NOTES,
+                name: "field notes".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+        ])),
+    );
+    // The board badges the second commune with three unread messages.
+    state.unread_by_guild.insert(STUDIO, 3);
+    state.apply_reply(
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: vec![ovvc_core::CategoryMeta {
+                id: PROJECTS,
+                guild_id: GUILD,
+                name: "projects".to_string(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_000,
+            }],
+            channels: vec![
+                design_channel(GENERAL, "general", ChannelKind::Text, None),
+                design_channel(
+                    ANNOUNCEMENTS,
+                    "announcements",
+                    ChannelKind::Announcement,
+                    None,
+                ),
+                design_channel(STANDUP, "standup", ChannelKind::Voice, None),
+                design_channel(FORUM, "forum", ChannelKind::Forum, None),
+                design_channel(BUILD, "build", ChannelKind::Text, Some(PROJECTS)),
+            ],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::Members(GUILD),
+        Ok(Reply::Members(vec![
+            member(&me(), "Conleth"),
+            member(&other(), "Ada"),
+            member(&third(), "Grace"),
+        ])),
+    );
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: GUILD,
+        author: other().author_id(),
+        status: PresenceStatus::Online,
+    });
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: GUILD,
+        author: third().author_id(),
+        status: PresenceStatus::Away,
+    });
+
+    let ada = design_event(
+        &other(),
+        1,
+        DESIGN_TS,
+        EventKind::Message {
+            body: "the new loading screen looks much smoother now.".to_string(),
+        },
+    );
+    let reply = design_event(
+        &me(),
+        2,
+        DESIGN_TS + 120,
+        EventKind::MessageV2 {
+            body: "it also feels faster on my machine.".to_string(),
+            reply_to: Some(ada.id().expect("ada's event id")),
+            mentions: Vec::new(),
+        },
+    );
+    let edit = design_event(
+        &me(),
+        3,
+        DESIGN_TS + 120,
+        EventKind::MessageEdited {
+            target: reply.id().expect("own event id"),
+            body: "it also feels faster on my machine.".to_string(),
+        },
+    );
+    let grace = design_event(
+        &third(),
+        4,
+        DESIGN_TS + 240,
+        EventKind::MessageV2 {
+            body: "voice sounds clear on my end now.".to_string(),
+            reply_to: None,
+            mentions: vec![me().author_id()],
+        },
+    );
+    let grace_id = grace.id().expect("grace's event id");
+    let mut events = vec![ada, reply, edit, grace];
+    // `[+1 3] [:joy: 1]` on Grace's message: three authors on the thumbs up,
+    // one on the joy reaction.
+    for (seq, author, emoji) in [
+        (5, me(), "\u{1f44d}"),
+        (6, other(), "\u{1f44d}"),
+        (7, third(), "\u{1f44d}"),
+        (8, other(), "\u{1f602}"),
+    ] {
+        events.push(design_event(
+            &author,
+            seq,
+            DESIGN_TS + 300,
+            EventKind::ReactionAdded {
+                target: grace_id,
+                emoji: emoji.to_string(),
+            },
+        ));
+    }
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events,
+            more: false,
+        })),
+    );
+
+    let mut unread = HashMap::new();
+    unread.insert(GENERAL, 2usize);
+    unread.insert(ANNOUNCEMENTS, 2usize);
+    state.apply_reply(RequestTag::Unread(GUILD), Ok(Reply::Unread(unread)));
+
+    state.apply_event(DaemonEvent::Typing {
+        guild_id: GUILD,
+        channel_id: GENERAL,
+        author: other().author_id(),
+        until_ms: now_ms() + 6_000,
+    });
+    state.apply_reply(
+        RequestTag::Connection(GUILD),
+        Ok(Reply::Connection(ConnectionStateDto {
+            guild_id: GUILD,
+            connected: true,
+            peer_id: Some("12D3KooWdesign".to_string()),
+            listen_addresses: vec!["/ip4/0.0.0.0/udp/4001/quic-v1".to_string()],
+            external_addresses: Vec::new(),
+            peers: vec![
+                design_peer(&other(), "ada"),
+                design_peer(&third(), "grace"),
+                design_peer(&fifth(), "noah"),
+                design_peer(&sixth(), "wren"),
+            ],
+            nat: None,
+        })),
+    );
+    state
+}
+
 fn render(ctx: &Context, state: &mut AppState, size: [f32; 2]) -> Vec<Action> {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
@@ -2562,6 +2793,43 @@ fn parity_screenshots_are_written() {
         .expect("write the DM window text dump");
 }
 
+/// The fixture is only a parity reference if it still draws the board's copy.
+/// This fails when a change renames, reorders or drops one of those strings, so
+/// a diff number can never drift away from the frame it is measured against.
+#[test]
+fn the_design_fixture_draws_the_board_copy() {
+    let texts = parity_visible_texts(design_parity_state());
+    let all = texts.join("\n");
+    for expected in [
+        "-- late night devs --",
+        "[1] late night devs",
+        "[2] studio (3)",
+        "[3] field notes",
+        "4 people online",
+        "#general",
+        "[2 unread]",
+        "2026-11-16",
+        "21:04",
+        "21:06",
+        "21:08",
+        "the new loading screen looks much smoother now.",
+        "| re <Ada>: the new loading screen looks much smoother now.",
+        "it also feels faster on my machine.",
+        "voice sounds clear on my end now.",
+        "[edited]",
+        "[mention]",
+        "[+1 3]",
+        "[:joy: 1]",
+        "-- Ada is typing",
+        "members 3",
+    ] {
+        assert!(
+            all.contains(expected),
+            "the design fixture lost {expected:?}"
+        );
+    }
+}
+
 fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
     let mut harness = parity_harness(state);
     harness.run();
@@ -2583,7 +2851,7 @@ fn design_size_screenshots_are_written() {
         .join("../../target/design-preview/design-size");
     std::fs::create_dir_all(&dir).expect("create the design-size directory");
     let screens: Vec<(&str, AppState, [f32; 2])> = vec![
-        ("main-chat", populated_state(), [1920.0, 1080.0]),
+        ("main-chat", design_parity_state(), [1920.0, 1080.0]),
         ("dm", dm_state(), [1920.0, 1080.0]),
         (
             "voice",
