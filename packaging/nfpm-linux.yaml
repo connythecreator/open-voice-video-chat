@@ -14,8 +14,9 @@ arch: amd64
 platform: linux
 version: ${NFPM_VERSION}
 release: 1
-# The release workflow supplies a packager-appropriate version: Debian/RPM use
-# 0.5.0~alpha.1, Arch Linux uses 0.5.0.alpha.1. Keep the string as given.
+# The release workflow supplies a packager-appropriate version. A stable
+# release uses the bare version; a pre-release uses the packager's suffix
+# (Debian/RPM `~alpha.1`, Arch `alpha.1`). Keep the string as given.
 version_schema: none
 section: net
 priority: optional

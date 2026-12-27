@@ -3336,6 +3336,7 @@ mod tests {
     use clap::Parser;
     use ovvc_control::{ProfileSet, VoiceProfile};
     use ovvc_core::Identity;
+    use ovvc_ipc::VOICE_SPECTRUM_BANDS;
 
     use super::*;
 
@@ -3617,6 +3618,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_ipc::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         };
         let line = voice_audio_line(&stats);
         assert!(line.contains("transport=webrtc"), "{line}");

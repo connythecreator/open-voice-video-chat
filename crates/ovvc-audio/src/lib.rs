@@ -34,6 +34,7 @@ pub mod hub_mixer;
 pub mod pipeline_config;
 pub mod screen_audio;
 pub mod service;
+pub mod spectrum;
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pipewire;
@@ -68,5 +69,6 @@ pub use service::{
     AudioCallConfig, AudioCommand, AudioEvent, AudioEventEnvelope, AudioHandle, AudioStats,
     SendOutcome, spawn,
 };
+pub use spectrum::SpectrumAnalyzer;
 #[cfg(windows)]
 pub use wasapi::WasapiBackend;

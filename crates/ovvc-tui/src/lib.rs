@@ -281,7 +281,7 @@ async fn event_loop(
 
     // The spinner only animates while a connect, sync or history load is on
     // screen. The select precondition disables this branch when idle, so a
-    // quiet terminal is not redrawn ten times a second.
+    // quiet terminal is not redrawn four times a second.
     let mut animation = tokio::time::interval(Duration::from_millis(SPINNER_FRAME_MS));
     animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

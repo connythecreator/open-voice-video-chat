@@ -2282,7 +2282,7 @@ pub const PERMISSION_ROWS: [PermissionRow; 19] = [
     PermissionRow {
         bit: Permission::MANAGE_PEERS,
         name: "MANAGE_PEERS",
-        label: "manage peers",
+        label: "manage people",
         group: PermissionGroup::Administration,
         reserved: false,
     },
@@ -5996,6 +5996,7 @@ mod tests {
     use ovvc_core::EventBody;
     use ovvc_core::EventKind;
     use ovvc_core::Identity;
+    use ovvc_ipc::VOICE_SPECTRUM_BANDS;
 
     fn identity() -> Identity {
         Identity::from_seed([7u8; 32])
@@ -7485,6 +7486,7 @@ mod tests {
             downlink_profile: None,
             media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
             key_confirmed: true,
+            bands: [0.0; VOICE_SPECTRUM_BANDS],
         }
     }
 

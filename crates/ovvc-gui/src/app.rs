@@ -136,8 +136,12 @@ pub struct App {
     /// Whether the viewport has already been resized from the load surface to
     /// the main window.
     startup_transitioned: bool,
-    /// The load surface size last requested from the compositor, so a phase or
-    /// details change resizes once rather than every frame.
+    /// The phase size last requested from the compositor.
+    ///
+    /// Starts unset (`[0.0, 0.0]`), not at the 380x244 design size: the first
+    /// frame must request the size again after the text-scale zoom factor is
+    /// installed. Otherwise a 125% scale opens at 304x195 points and the
+    /// startup stage rows overlap the footer.
     startup_size: [f32; 2],
     /// A phase resize is being repeated until the compositor holds it, then
     /// stops so a normal user resize is not fought.
@@ -265,6 +269,14 @@ impl App {
             &context.egui_ctx,
             theme::load_configured(client_config.as_ref()),
         );
+        theme::remember_active(&context.egui_ctx);
+        if std::env::var_os("OVVC_THEME_DEBUG").is_some() {
+            eprintln!(
+                "ovvc-gui: theme {} from {:?}",
+                theme::active(&context.egui_ctx).name(),
+                theme::theme_path()
+            );
+        }
         let mut state = AppState::new();
         // The level is shared with the terminal frontend, so both start in the
         // same one after a restart.
@@ -342,7 +354,7 @@ impl App {
             ptm_held: false,
             startup,
             startup_transitioned,
-            startup_size: [380.0, 244.0],
+            startup_size: [0.0, 0.0],
             startup_resize_pending: false,
             startup_resize_started: None,
             screenshot: None,
@@ -399,7 +411,7 @@ impl App {
             ptm_held: false,
             startup: Startup::disabled(),
             startup_transitioned: true,
-            startup_size: [380.0, 244.0],
+            startup_size: [0.0, 0.0],
             startup_resize_pending: false,
             startup_resize_started: None,
             screenshot: None,
@@ -680,7 +692,19 @@ impl App {
 
     fn handle_startup_action(&mut self, action: StartupAction, ctx: &egui::Context, now: Instant) {
         match action {
-            StartupAction::ToggleDetails => self.startup.toggle_details(),
+            StartupAction::ToggleDetails => {
+                self.startup.toggle_details();
+                // The compact gate is 380x244: the stage list and the log
+                // cannot both fit, and forcing the log into the footer is what
+                // produced the overlapped buttons. Open a taller surface while
+                // the details are showing, then return to the compact gate.
+                let height = if self.startup.details_open() {
+                    420.0
+                } else {
+                    244.0
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(380.0, height)));
+            }
             StartupAction::CopyLog => ctx.copy_text(self.startup.log_text()),
             StartupAction::Retry => {
                 self.startup.retry(self.startup.plugins(), now);
@@ -1241,7 +1265,12 @@ impl App {
         // image blob once and let the draw pass decode it.
         let members = self.state.members.clone();
         for member in members {
-            if self.avatar_profiles_requested.insert(member.author) {
+            // Opening a profile already requests this member's record. Do not
+            // send the avatar request for the same author in the same frame;
+            // the next frame retries it once the profile request has settled.
+            let profile_in_flight =
+                self.state.profile_author == Some(member.author) && self.state.profile_loading;
+            if !profile_in_flight && self.avatar_profiles_requested.insert(member.author) {
                 self.bridge.send(
                     Op::GetMember {
                         guild_id,

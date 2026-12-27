@@ -20,6 +20,7 @@ mod headless;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use egui::{Context, RawInput, Rect, pos2, vec2};
 use egui_kittest::kittest::Queryable;
@@ -29,13 +30,15 @@ use ovvc_core::{
     EventBody, EventId, EventKind, GuildId, GuildMeta, Identity, MemberInfo, MemberProfile,
     SignedEvent,
 };
+use ovvc_gui::startup::{Plugins, Startup};
 use ovvc_gui::state::{
     Action, AppState, DetailLevel, Dialog, FriendsSection, RequestTag, ScreenView, SettingsScope,
     SettingsTab, WizardStep,
 };
 use ovvc_ipc::{
     CAP_ROLE_WRITE, ConnectionStateDto, DaemonEvent, FriendEntry, FriendState, IpcError,
-    PeerSnapshot, Reply, SearchHit, VideoOptions, VideoSourceKind, VoiceAudioStats,
+    PeerSnapshot, Reply, SearchHit, VOICE_SPECTRUM_BANDS, VideoOptions, VideoSourceKind,
+    VoiceAudioStats,
 };
 use ovvc_media::{CallId, ProfileSet, VoiceMember, VoiceProfile};
 
@@ -290,6 +293,239 @@ fn populated_state() -> AppState {
     state
 }
 
+// --- The design board's own fixture -----------------------------------------
+//
+// `Screen / Main chat — shipped 1920x1080` draws specific copy: the commune
+// "late night devs", five channels in two groups, three members and three
+// messages carrying a reply, an edit, a mention and two reactions. A pixel
+// diff only measures chrome when the app draws the same content, so this state
+// mirrors the frame instead of `populated_state`.
+
+/// 2026-11-16 21:04 UTC: the board's date rule and its first message time.
+const DESIGN_TS: u64 = 1_794_863_040;
+
+const ANNOUNCEMENTS: ChannelId = ChannelId([21; 16]);
+const STANDUP: ChannelId = ChannelId([22; 16]);
+const FORUM: ChannelId = ChannelId([23; 16]);
+const BUILD: ChannelId = ChannelId([24; 16]);
+const PROJECTS: ChannelId = ChannelId([25; 16]);
+const STUDIO: GuildId = GuildId([26; 32]);
+const FIELD_NOTES: GuildId = GuildId([27; 32]);
+
+fn design_event(author: &Identity, seq: u64, at: u64, kind: EventKind) -> SignedEvent {
+    author
+        .sign_body(EventBody {
+            version: 2,
+            guild_id: GUILD,
+            channel_id: Some(GENERAL),
+            author: author.author_id(),
+            seq,
+            lamport: seq,
+            timestamp: at,
+            prev: None,
+            kind,
+        })
+        .expect("sign the design fixture event")
+}
+
+fn design_channel(
+    id: ChannelId,
+    name: &str,
+    kind: ChannelKind,
+    parent: Option<ChannelId>,
+) -> ovvc_core::ChannelView {
+    ovvc_core::ChannelView {
+        id,
+        guild_id: GUILD,
+        name: name.to_string(),
+        created_by: me().author_id(),
+        created_at: 1_700_000_000,
+        kind,
+        parent,
+    }
+}
+
+fn design_peer(identity: &Identity, name: &str) -> PeerSnapshot {
+    PeerSnapshot {
+        peer: format!("12D3KooW{name}"),
+        author: Some(identity.author_id()),
+        connected: true,
+        addresses: vec!["/ip4/198.51.100.2/udp/4001/quic-v1".to_string()],
+    }
+}
+
+fn design_parity_state() -> AppState {
+    let mut state = connected_state();
+    state.apply_reply(
+        RequestTag::Guilds,
+        Ok(Reply::Guilds(vec![
+            GuildMeta {
+                id: GUILD,
+                name: "late night devs".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+            GuildMeta {
+                id: STUDIO,
+                name: "studio".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+            GuildMeta {
+                id: FIELD_NOTES,
+                name: "field notes".to_string(),
+                founder: me().author_id(),
+                created_at: 1_700_000_000,
+            },
+        ])),
+    );
+    // The board badges the second commune with three unread messages.
+    state.unread_by_guild.insert(STUDIO, 3);
+    state.apply_reply(
+        RequestTag::ChannelTree(GUILD),
+        Ok(Reply::ChannelTree(ovvc_ipc::ChannelTreeDto {
+            categories: vec![ovvc_core::CategoryMeta {
+                id: PROJECTS,
+                guild_id: GUILD,
+                name: "projects".to_string(),
+                created_by: me().author_id(),
+                created_at: 1_700_000_000,
+            }],
+            channels: vec![
+                design_channel(GENERAL, "general", ChannelKind::Text, None),
+                design_channel(
+                    ANNOUNCEMENTS,
+                    "announcements",
+                    ChannelKind::Announcement,
+                    None,
+                ),
+                design_channel(STANDUP, "standup", ChannelKind::Voice, None),
+                design_channel(FORUM, "forum", ChannelKind::Forum, None),
+                design_channel(BUILD, "build", ChannelKind::Text, Some(PROJECTS)),
+            ],
+        })),
+    );
+    state.apply_reply(
+        RequestTag::Members(GUILD),
+        Ok(Reply::Members(vec![
+            member(&me(), "Conleth"),
+            member(&other(), "Ada"),
+            member(&third(), "Grace"),
+        ])),
+    );
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: GUILD,
+        author: other().author_id(),
+        status: PresenceStatus::Online,
+    });
+    state.apply_event(DaemonEvent::Presence {
+        guild_id: GUILD,
+        author: third().author_id(),
+        status: PresenceStatus::Away,
+    });
+
+    let ada = design_event(
+        &other(),
+        1,
+        DESIGN_TS,
+        EventKind::Message {
+            body: "the new loading screen looks much smoother now.".to_string(),
+        },
+    );
+    let reply = design_event(
+        &me(),
+        2,
+        DESIGN_TS + 120,
+        EventKind::MessageV2 {
+            body: "it also feels faster on my machine.".to_string(),
+            reply_to: Some(ada.id().expect("ada's event id")),
+            mentions: Vec::new(),
+        },
+    );
+    let edit = design_event(
+        &me(),
+        3,
+        DESIGN_TS + 120,
+        EventKind::MessageEdited {
+            target: reply.id().expect("own event id"),
+            body: "it also feels faster on my machine.".to_string(),
+        },
+    );
+    let grace = design_event(
+        &third(),
+        4,
+        DESIGN_TS + 240,
+        EventKind::MessageV2 {
+            body: "voice sounds clear on my end now.".to_string(),
+            reply_to: None,
+            mentions: vec![me().author_id()],
+        },
+    );
+    let grace_id = grace.id().expect("grace's event id");
+    let mut events = vec![ada, reply, edit, grace];
+    // `[+1 3] [:joy: 1]` on Grace's message: three authors on the thumbs up,
+    // one on the joy reaction.
+    for (seq, author, emoji) in [
+        (5, me(), "\u{1f44d}"),
+        (6, other(), "\u{1f44d}"),
+        (7, third(), "\u{1f44d}"),
+        (8, other(), "\u{1f602}"),
+    ] {
+        events.push(design_event(
+            &author,
+            seq,
+            DESIGN_TS + 300,
+            EventKind::ReactionAdded {
+                target: grace_id,
+                emoji: emoji.to_string(),
+            },
+        ));
+    }
+    state.apply_reply(
+        RequestTag::HistoryBefore {
+            guild_id: GUILD,
+            channel_id: GENERAL,
+            cursor: None,
+        },
+        Ok(Reply::HistoryPage(ovvc_core::EventPage {
+            events,
+            more: false,
+        })),
+    );
+
+    let mut unread = HashMap::new();
+    unread.insert(GENERAL, 2usize);
+    unread.insert(ANNOUNCEMENTS, 2usize);
+    state.apply_reply(RequestTag::Unread(GUILD), Ok(Reply::Unread(unread)));
+    // The board's forum row carries the `[m]` marker.
+    state.notification_settings.muted_channels = vec![FORUM];
+
+    state.apply_event(DaemonEvent::Typing {
+        guild_id: GUILD,
+        channel_id: GENERAL,
+        author: other().author_id(),
+        until_ms: now_ms() + 6_000,
+    });
+    state.apply_reply(
+        RequestTag::Connection(GUILD),
+        Ok(Reply::Connection(ConnectionStateDto {
+            guild_id: GUILD,
+            connected: true,
+            peer_id: Some("12D3KooWdesign".to_string()),
+            listen_addresses: vec!["/ip4/0.0.0.0/udp/4001/quic-v1".to_string()],
+            external_addresses: Vec::new(),
+            peers: vec![
+                design_peer(&other(), "ada"),
+                design_peer(&third(), "grace"),
+                design_peer(&fifth(), "noah"),
+                design_peer(&sixth(), "wren"),
+            ],
+            nat: None,
+        })),
+    );
+    state
+}
+
 fn render(ctx: &Context, state: &mut AppState, size: [f32; 2]) -> Vec<Action> {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
@@ -406,6 +642,7 @@ fn the_voice_panel_renders_the_call_roster_and_audio() {
         downlink_profile: Some(VoiceProfile::Standard),
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     state.voice.error = Some("could not connect WebRTC peer 3f2a: timed out".to_string());
     let local = me().author_id();
@@ -524,7 +761,7 @@ fn the_connection_block_never_shows_crypto_or_transport_internals() {
             let texts = visible_texts(&harness);
             assert_no_clutter(&texts);
             assert!(
-                texts.iter().any(|text| text.contains("net:online")),
+                texts.iter().any(|text| text.contains("online")),
                 "the plain status line must still render at {level:?} {size:?}: {texts:?}"
             );
             assert!(
@@ -826,7 +1063,7 @@ fn assigning_a_role_emits_the_action() {
     let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[+] member")
+        .query_by_label("member")
         .expect("Ada can assign the member role")
         .click();
     harness.run();
@@ -962,9 +1199,15 @@ fn visible_texts(harness: &egui_kittest::Harness<'_, AppState>) -> Vec<String> {
 
 /// The vocabulary the window must never show, even at Expert. The detailed
 /// facts belong to the daemon log.
-const CLUTTER_STRINGS: [&str; 12] = [
+const CLUTTER_STRINGS: [&str; 18] = [
     "e2ee",
     "epoch",
+    "net:online",
+    "net:offline",
+    "identity key",
+    "peer-to-peer",
+    "signed logs",
+    "tui",
     "trust signed",
     "rtt=",
     "lost=",
@@ -1043,7 +1286,7 @@ fn custom_painted_buttons_expose_the_button_role() {
     // screen readers and OS-level drivers cannot activate them.
     let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
     harness.run();
-    for label in ["[>] join", "[i] invite"] {
+    for label in ["join", "invite"] {
         let node = harness
             .query_by_label(label)
             .unwrap_or_else(|| panic!("missing {label}"));
@@ -1109,14 +1352,17 @@ fn the_current_user_card_owns_identity_and_the_members_toggle() {
         harness.query_by_label("settings").is_some(),
         "no settings control"
     );
-    assert!(harness.query_by_label("[M]").is_some(), "no members toggle");
-    harness.query_by_label("[M]").expect("[M]").click();
+    assert!(
+        harness.query_by_label("members").is_some(),
+        "no members toggle"
+    );
+    harness.query_by_label("members").expect("members").click();
     harness.run();
     assert!(!harness.state().show_members);
     // The collapsed rail keeps `[M]`, so the panel can be reopened without a
     // second top-bar control.
-    assert!(harness.query_by_label("[M]").is_some());
-    harness.query_by_label("[M]").expect("[M]").click();
+    assert!(harness.query_by_label("members").is_some());
+    harness.query_by_label("members").expect("members").click();
     harness.run();
     assert!(harness.state().show_members);
 
@@ -1228,7 +1474,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
 
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -1239,7 +1485,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("the next action should be present")
             .accesskit_node()
             .is_disabled(),
@@ -1251,9 +1497,7 @@ fn setup_requires_an_identity_and_preselects_no_theme() {
     assert_eq!(harness.state().wizard_theme_index, None);
     for preset in ovvc_gui::theme::Preset::all() {
         assert!(
-            harness
-                .query_by_label(&format!("[ {} ]", preset.label()))
-                .is_some(),
+            harness.query_by_label(preset.label()).is_some(),
             "the setup theme step should offer {}",
             preset.label()
         );
@@ -1272,7 +1516,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1284,7 +1528,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1295,7 +1539,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] next")
+            .query_by_label("next")
             .expect("next")
             .accesskit_node()
             .is_disabled(),
@@ -1306,7 +1550,7 @@ fn setup_requires_an_identity_and_a_theme_and_leaves_the_commune_to_the_empty_st
     harness.run();
     assert!(
         !harness
-            .query_by_label("[>] finish")
+            .query_by_label("finish")
             .expect("finish")
             .accesskit_node()
             .is_disabled(),
@@ -1434,9 +1678,7 @@ fn the_invite_dialog_names_the_address_and_the_join_path() {
         "invite should explain the remote path: {texts:?}"
     );
     assert!(
-        harness
-            .query_by_label("[>] join a friend instead")
-            .is_some(),
+        harness.query_by_label("join a friend instead").is_some(),
         "invite should offer the join path"
     );
 }
@@ -2022,7 +2264,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         // At rest the band is absent: no fill, no border and, most importantly,
         // no controls in the accessibility tree.
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_none(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_none(),
             "the action band must be absent at rest at {size:?}"
         );
 
@@ -2042,13 +2287,13 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         let first = harness
-            .query_all_by_label("[<] reply")
+            .query_all_by_label("Reply to this message")
             .next()
             .unwrap_or_else(|| panic!("the band did not appear on hover at {size:?}"))
             .rect();
         assert!(
             !harness
-                .query_all_by_label("[<] reply")
+                .query_all_by_label("Reply to this message")
                 .next()
                 .expect("reply control")
                 .accesskit_node()
@@ -2060,7 +2305,7 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         for frame in 0..6 {
             harness.step();
             let reply = harness
-                .query_all_by_label("[<] reply")
+                .query_all_by_label("Reply to this message")
                 .next()
                 .unwrap_or_else(|| panic!("the band vanished on frame {frame} at {size:?}"));
             assert_eq!(reply.rect(), first, "the band moved on frame {frame}");
@@ -2083,7 +2328,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_none(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_none(),
             "the band must hide when the pointer leaves the row at {size:?}"
         );
 
@@ -2094,7 +2342,10 @@ fn the_message_actions_are_hidden_at_rest_and_revealed_on_hover_and_focus() {
         harness.step();
         harness.step();
         assert!(
-            harness.query_all_by_label("[<] reply").next().is_some(),
+            harness
+                .query_all_by_label("Reply to this message")
+                .next()
+                .is_some(),
             "keyboard focus must reveal the band at {size:?}"
         );
         harness
@@ -2146,7 +2397,7 @@ fn the_top_bar_reads_dms_find_then_the_field_at_280() {
         let mut harness = harness_with(populated_state(), size);
         harness.run();
         let dms = harness
-            .query_by_label("[dms]")
+            .query_by_label("direct messages")
             .expect("the direct-message entry")
             .rect();
         let find = harness
@@ -2215,7 +2466,7 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
         let mut harness = harness_with(state, size);
         harness.run();
         let close = harness
-            .query_by_label("[ close ]")
+            .query_by_label("close")
             .unwrap_or_else(|| panic!("the invite dialog has no close control at {size:?}"))
             .rect();
         assert!(
@@ -2223,7 +2474,7 @@ fn the_invite_dialog_is_centred_and_has_a_close_control() {
             "the invite dialog is still pinned to the left at {size:?}: {close:?}"
         );
         harness
-            .query_by_label("[ close ]")
+            .query_by_label("close")
             .expect("close control")
             .click();
         harness.run();
@@ -2544,6 +2795,43 @@ fn parity_screenshots_are_written() {
         .expect("write the DM window text dump");
 }
 
+/// The fixture is only a parity reference if it still draws the board's copy.
+/// This fails when a change renames, reorders or drops one of those strings, so
+/// a diff number can never drift away from the frame it is measured against.
+#[test]
+fn the_design_fixture_draws_the_board_copy() {
+    let texts = parity_visible_texts(design_parity_state());
+    let all = texts.join("\n");
+    for expected in [
+        "-- late night devs --",
+        "[1] late night devs",
+        "[2] studio (3)",
+        "[3] field notes",
+        "4 people online",
+        "#general",
+        "[2 unread]",
+        "2026-11-16",
+        "21:04",
+        "21:06",
+        "21:08",
+        "the new loading screen looks much smoother now.",
+        "| re <Ada>: the new loading screen looks much smoother now.",
+        "it also feels faster on my machine.",
+        "voice sounds clear on my end now.",
+        "[edited]",
+        "[mention]",
+        "[+1 3]",
+        "[:joy: 1]",
+        "-- Ada is typing",
+        "members 3",
+    ] {
+        assert!(
+            all.contains(expected),
+            "the design fixture lost {expected:?}"
+        );
+    }
+}
+
 fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
     let mut harness = parity_harness(state);
     harness.run();
@@ -2552,6 +2840,93 @@ fn write_parity_screenshot(path: &std::path::Path, state: AppState) {
     let texts = visible_texts(&harness);
     std::fs::write(path.with_extension("txt"), texts.join("\n"))
         .expect("write the parity text dump");
+}
+
+/// Render every shipped screen at the OpenPencil frame size.
+///
+/// The kittest harness wraps the app in an 8 px outer margin, so the native
+/// size is the design size plus 16 px on each axis; the comparison crops the
+/// margin back off. These files are the app side of the per-screen diff.
+#[test]
+fn design_size_screenshots_are_written() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/design-preview/design-size");
+    std::fs::create_dir_all(&dir).expect("create the design-size directory");
+    let screens: Vec<(&str, AppState, [f32; 2])> = vec![
+        ("main-chat", design_parity_state(), [1920.0, 1080.0]),
+        ("dm", dm_state(), [1920.0, 1080.0]),
+        (
+            "voice",
+            voice_state(true, DetailLevel::Simple),
+            [1920.0, 1080.0],
+        ),
+        ("video", voice_grid_state(false), [1920.0, 1080.0]),
+        (
+            "settings",
+            settings_state(SettingsTab::User, DetailLevel::Simple),
+            [1920.0, 1080.0],
+        ),
+        (
+            "setup",
+            wizard_state(WizardStep::Identity),
+            [1920.0, 1080.0],
+        ),
+        ("diagnostics", diagnostics_state(), [1920.0, 1080.0]),
+        ("network-map", network_map_state(), [1180.0, 760.0]),
+    ];
+    for (name, state, size) in screens {
+        let image = render_design_size(state, size);
+        image
+            .save(dir.join(format!("{name}.png")))
+            .expect("write a design-size screenshot");
+    }
+
+    let now = Instant::now();
+    let startup = Startup::new(Plugins { allowed: 0 }, now);
+    // A guild is selected so the subtitle shows the join line the board draws
+    // instead of repeating the title.
+    let loader_state = populated_state();
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(vec2(380.0 + 16.0, 244.0 + 16.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .renderer(headless::renderer())
+        .build_ui_state(
+            move |ui, startup| {
+                let mut actions = Vec::new();
+                ovvc_gui::startup_ui::draw(ui, startup, &loader_state, &mut actions, now);
+            },
+            startup,
+        );
+    harness.run();
+    let image = harness.render().expect("render the startup loader");
+    crop_design_margin(&image, [380, 244])
+        .save(dir.join("startup-loader.png"))
+        .expect("write the startup loader screenshot");
+}
+
+fn render_design_size(state: AppState, size: [f32; 2]) -> image::RgbaImage {
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(vec2(size[0] + 16.0, size[1] + 16.0))
+        .with_context_setup(ovvc_gui::theme::install)
+        .with_max_steps(8)
+        .with_accessibility_check(false)
+        .renderer(headless::renderer())
+        .build_ui_state(
+            |ui, state| {
+                let mut actions = Vec::new();
+                ovvc_gui::ui::draw(ui, state, &mut actions);
+            },
+            state,
+        );
+    harness.run();
+    let image = harness.render().expect("render a design-size screenshot");
+    crop_design_margin(&image, [size[0] as u32, size[1] as u32])
+}
+
+fn crop_design_margin(image: &image::RgbaImage, size: [u32; 2]) -> image::RgbaImage {
+    image::imageops::crop_imm(image, 8, 8, size[0], size[1]).to_image()
 }
 
 /// The screenshot harness is for raster comparison, not accessibility
@@ -2883,6 +3258,7 @@ fn voice_state(joined: bool, level: DetailLevel) -> AppState {
         downlink_profile: None,
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     let local = me().author_id();
     let peer = other().author_id();
@@ -3017,6 +3393,7 @@ fn voice_settings_state() -> AppState {
         downlink_profile: None,
         media_key_schedule: ovvc_media::MediaKeySchedule::XWingV2,
         key_confirmed: true,
+        bands: [0.0; VOICE_SPECTRUM_BANDS],
     });
     state
 }
@@ -3329,11 +3706,7 @@ fn the_settings_tabs_match_the_design() {
     }
 
     let network = parity_visible_texts(settings_state(SettingsTab::Network, DetailLevel::Simple));
-    for expected in [
-        "this device's addresses, peers and online state",
-        "state",
-        "peers",
-    ] {
+    for expected in ["this device's connection", "state", "online"] {
         assert!(
             network.iter().any(|text| text.contains(expected)),
             "the network tab is missing {expected:?}: {network:?}"
@@ -3633,7 +4006,7 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
     harness.run();
     assert_eq!(harness.state().dialog, Dialog::LeaveGuild);
     harness
-        .query_by_label("[ leave commune ]")
+        .query_by_label("leave commune")
         .expect("leave confirmation")
         .click();
     harness.run();
@@ -3659,7 +4032,7 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
     harness.run();
     assert_eq!(harness.state().dialog, Dialog::DeleteGuild);
     harness
-        .query_by_label("[ delete from this device ]")
+        .query_by_label("delete from this device")
         .expect("delete confirmation")
         .click();
     harness.run();
@@ -3674,36 +4047,37 @@ fn commune_leave_and_delete_controls_confirm_and_emit_actions() {
 }
 
 #[test]
-fn commune_settings_live_above_channels_and_keep_personal_settings_separate() {
+fn commune_settings_live_behind_the_sidebar_header_menu() {
     use egui_kittest::kittest::Queryable;
 
     let mut harness = harness_with(populated_state(), [1180.0, 760.0]);
     harness.run();
-    let entry = harness
-        .query_by_label("commune settings")
-        .expect("a commune settings row above the channels");
-    let entry_y = entry.rect().top();
-    let channel_y = harness
-        .query_all_by_label("general")
-        .next()
-        .map(|node| node.rect().top())
-        .unwrap_or(f32::MAX);
+    // The board's sidebar carries channels and nothing else: commune
+    // administration is one step away, behind the header's menu.
     assert!(
-        entry_y <= channel_y,
-        "commune settings must sit above the channel list"
+        harness.query_by_label("commune settings").is_none(),
+        "the sidebar must not carry a settings row"
+    );
+    assert!(
+        harness.query_by_label("channels").is_some(),
+        "the channel list keeps its heading"
     );
 
-    entry.click();
+    harness
+        .query_by_label("commune")
+        .expect("the commune header menu trigger")
+        .click();
+    harness.run();
+    harness
+        .query_by_label("commune settings")
+        .expect("commune settings in the header menu")
+        .click();
     harness.run();
     assert_eq!(harness.state().screen, ScreenView::CommuneSettings);
     assert_eq!(harness.state().settings_tab, SettingsTab::Overview);
     assert!(
         harness.query_by_label("appearance").is_none(),
         "personal settings must not be listed in the commune window"
-    );
-    assert!(
-        harness.query_all_by_label("overview").next().is_some(),
-        "the commune window lists its overview"
     );
 }
 
@@ -3944,7 +4318,7 @@ fn the_plugins_tab_is_present_with_the_feature() {
 #[test]
 fn the_main_chat_matches_the_design() {
     let texts = parity_visible_texts(populated_state());
-    for expected in ["[dms]", "find:", "1 peer", "@Conleth", "[>] send"] {
+    for expected in ["find:", "1 person online", "@Conleth", "send"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the main chat is missing {expected:?}: {texts:?}"
@@ -3983,7 +4357,7 @@ fn the_dm_window_has_its_composer_and_status_bar() {
     let mut harness = dm_harness(dm_window_state(), [1180.0, 760.0]);
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["[>] send", "net:online", "dms", "@Conleth"] {
+    for expected in ["send", "online", "@Conleth"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the DM window is missing {expected:?}: {texts:?}"
@@ -4030,7 +4404,7 @@ fn the_attach_control_emits_the_picker_action() {
     let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[a] attach")
+        .query_by_label("attach")
         .expect("the attach control")
         .click();
     harness.run();
@@ -4110,8 +4484,8 @@ fn the_utility_screens_match_the_design() {
     let invite = parity_visible_texts(invite_state());
     for expected in [
         "this code is the whole invitation",
-        "[c] copy",
-        "[+] create another",
+        "copy",
+        "create another",
     ] {
         assert!(
             invite.iter().any(|text| text.contains(expected)),
@@ -4136,11 +4510,7 @@ fn the_utility_screens_match_the_design() {
     }
 
     let empty = parity_visible_texts(connected_state());
-    for expected in [
-        "welcome to ovvc",
-        "[+] start a commune",
-        "[>] join a friend",
-    ] {
+    for expected in ["welcome to ovvc", "start a commune", "join a friend"] {
         assert!(
             empty.iter().any(|text| text.contains(expected)),
             "the empty state is missing {expected:?}: {empty:?}"
@@ -4326,16 +4696,16 @@ fn the_network_map_matches_the_design() {
     state.detail_level = DetailLevel::Expert;
     let texts = parity_visible_texts(state);
     for expected in [
-        "network map: swarms and peers",
+        "network map",
         "connection",
-        "net:online",
-        "connected",
-        "swarms",
+        "online",
+        "1 device",
+        "communities",
         "this device",
         "solid: direct link",
         "dashed: relayed link",
-        "ring: swarm boundary",
-        "dot: peer device",
+        "ring: community",
+        "dot: device",
     ] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
@@ -4356,7 +4726,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let texts = visible_texts(&harness);
     // The tile grid is the single home for the participant captions; the old
     // duplicate "participants" strip is gone.
-    for expected in ["Conleth [you]", "Ada", "Grace", "[v] camera: on"] {
+    for expected in ["Conleth [you]", "Ada", "Grace", "camera on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the camera grid is missing {expected:?}: {texts:?}"
@@ -4377,7 +4747,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     let mut harness = parity_harness(voice_grid_state(true));
     harness.run();
     let texts = visible_texts(&harness);
-    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "[v] camera: on"] {
+    for expected in ["[sharing] Ada", "Conleth [you]", "Ada", "camera on"] {
         assert!(
             texts.iter().any(|text| text.contains(expected)),
             "the share stage is missing {expected:?}: {texts:?}"
@@ -4409,7 +4779,7 @@ fn the_camera_grid_and_share_stage_match_the_sketch() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[v] camera: off")),
+        texts.iter().any(|text| text.contains("camera off")),
         "the camera-off control is missing: {texts:?}"
     );
 }
@@ -4420,7 +4790,7 @@ fn the_voice_panel_camera_and_screen_buttons_emit_toggles() {
     harness.run();
 
     harness
-        .query_by_label("[v] camera: on")
+        .query_by_label("camera on")
         .expect("the camera control should be in the accessibility tree")
         .click();
     harness.run();
@@ -4439,7 +4809,7 @@ fn the_voice_panel_camera_and_screen_buttons_emit_toggles() {
 
     actions.borrow_mut().clear();
     harness
-        .query_by_label("[s] screen: off")
+        .query_by_label("screen off")
         .expect("the screen control should be in the accessibility tree")
         .click();
     harness.run();
@@ -4518,15 +4888,20 @@ fn the_commune_has_a_dms_entry_and_no_dm_rows() {
         }])),
     );
 
-    let texts = parity_visible_texts(state);
-    assert!(
-        texts.iter().any(|text| text.contains("[dms]")),
-        "the commune top bar has no [dms] entry: {texts:?}"
-    );
-    assert!(
-        !texts.iter().any(|text| text.contains("direct messages")),
-        "the commune sidebar still has a direct messages section: {texts:?}"
-    );
+    let mut harness = parity_harness(state);
+    harness.run();
+    let texts = visible_texts(&harness);
+    {
+        use egui_kittest::kittest::Queryable;
+        let entry = harness
+            .query_by_label("direct messages")
+            .expect("the commune top bar has no direct-messages action")
+            .rect();
+        assert!(
+            entry.left() > 216.0,
+            "the direct-messages entry is in the sidebar, not the top bar: {entry:?}"
+        );
+    }
     assert!(
         !texts.iter().any(|text| text.contains("dm @")),
         "the commune sidebar still has a DM row: {texts:?}"
@@ -4691,7 +5066,7 @@ fn the_dm_page_replaces_the_commune_in_the_main_window() {
         "the dm page did not replace the commune: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|text| text.contains("[dms]")),
+        !texts.iter().any(|text| text.contains("direct messages")),
         "the commune chrome is still drawn behind the dm page: {texts:?}"
     );
 }
@@ -4740,7 +5115,7 @@ fn detaching_the_page_requests_the_window() {
     let (mut harness, actions) = harness_collecting(dm_window_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[o] window")
+        .query_by_label("window")
         .expect("the dm page has no detach control")
         .click();
     harness.run();
@@ -4800,7 +5175,7 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[call]")),
+        texts.iter().any(|text| text.contains("call")),
         "the dm page has no call control: {texts:?}"
     );
 
@@ -4812,7 +5187,7 @@ fn the_dm_page_offers_a_call_and_shows_the_bar_only_with_a_call() {
     harness.run();
     let texts = visible_texts(&harness);
     assert!(
-        texts.iter().any(|text| text.contains("[ join call ]")),
+        texts.iter().any(|text| text.contains("join call")),
         "the dm call bar did not offer a join: {texts:?}"
     );
 
@@ -4959,7 +5334,7 @@ fn the_dms_entry_opens_the_friends_home_in_one_action() {
     let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[dms]")
+        .query_by_label("direct messages")
         .expect("the main window has no DM entry")
         .click();
     harness.run();
@@ -5112,7 +5487,7 @@ fn the_profile_add_friend_uses_the_same_friend_request() {
     let (mut harness, actions) = harness_collecting(state, [1180.0, 760.0]);
     harness.run();
     harness
-        .query_by_label("[+] add friend")
+        .query_by_label("add friend")
         .expect("the profile has no friend action")
         .click();
     harness.run();
@@ -5389,13 +5764,7 @@ fn the_thread_panel_renders_at_both_minimum_sizes() {
         let mut harness = harness_with(thread_open_state(), size);
         harness.run();
         let texts = visible_texts(&harness);
-        for expected in [
-            "follow-up",
-            "in #general",
-            "re <Ada>",
-            "[x] close",
-            "[>] send",
-        ] {
+        for expected in ["follow-up", "in #general", "re <Ada>", "close", "send"] {
             assert!(
                 texts.iter().any(|text| text.contains(expected)),
                 "the thread panel is missing {expected:?} at {size:?}: {texts:?}"
@@ -5562,7 +5931,7 @@ fn the_thread_controls_expose_button_roles_and_names() {
 
     let mut open = harness_with(thread_open_state(), [1180.0, 760.0]);
     open.run();
-    let close = open.query_by_label("[x] close").expect("the close control");
+    let close = open.query_by_label("close").expect("the close control");
     assert_eq!(close.accesskit_node().role(), egui::accesskit::Role::Button);
     assert!(
         close
@@ -5638,8 +6007,8 @@ fn the_voice_settings_screen_groups_audio_camera_and_screen() {
         "microphone level",
         "camera",
         "camera device",
-        "camera resolution",
-        "camera frame rate",
+        "camera quality",
+        "automatic",
         "screen share",
         "screen resolution",
         "720p",
@@ -5704,41 +6073,6 @@ fn the_voice_settings_controls_emit_video_options() {
             .screen_fps,
         10,
         "10 fps did not set the frame rate"
-    );
-
-    actions.borrow_mut().clear();
-    harness
-        .query_by_label("camera resolution: 720p")
-        .expect("the camera 720p control should be in the accessibility tree")
-        .click();
-    harness.run();
-    let changed = actions.borrow().iter().find_map(|action| match action {
-        Action::SetVideoOptions(options) => Some(options.clone()),
-        _ => None,
-    });
-    let changed = changed.expect("camera 720p must emit SetVideoOptions");
-    assert_eq!(
-        (changed.camera_width, changed.camera_height),
-        (1280, 720),
-        "camera 720p did not set 1280x720"
-    );
-
-    actions.borrow_mut().clear();
-    harness
-        .query_by_label("camera frame rate: 60 fps")
-        .expect("the camera 60 fps control should be in the accessibility tree")
-        .click();
-    harness.run();
-    let changed = actions.borrow().iter().find_map(|action| match action {
-        Action::SetVideoOptions(options) => Some(options.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        changed
-            .expect("camera 60 fps must emit SetVideoOptions")
-            .camera_fps,
-        60,
-        "camera 60 fps did not set the frame rate"
     );
 
     actions.borrow_mut().clear();
@@ -5871,4 +6205,63 @@ fn the_call_panel_has_no_topology_or_role_copy() {
             "the call panel still shows {forbidden:?}: {texts:?}"
         );
     }
+}
+
+/// The reaction menu is the band-pattern menu: its trigger only exists while
+/// the row is hovered, unless the popup is open. This is the regression that
+/// dropped the menu when the pointer left the trigger on its way to an item.
+#[test]
+fn the_reaction_menu_survives_the_pointer_crossing_into_its_items() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, actions) = harness_collecting(populated_state(), [1180.0, 760.0]);
+    harness.run();
+    reveal_message_actions(&mut harness);
+
+    let trigger = harness.get_by_label("Add a reaction");
+    let trigger_rect = trigger.rect();
+    trigger.click();
+    harness.run();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu did not open"
+    );
+
+    // Leave the trigger through the gap between it and the popup.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            trigger_rect.center().x,
+            trigger_rect.bottom() + 2.0,
+        )));
+    harness.step();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu closed while the pointer crossed to it"
+    );
+
+    // Enter the popup and settle a frame there.
+    let item = harness.get_by_label("+1").rect();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(item.center()));
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("+1").is_some(),
+        "the reaction menu closed after the pointer entered it"
+    );
+
+    // The item is still live inside the popup.
+    harness.get_by_label("+1").click();
+    harness.run();
+    assert!(
+        actions
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, Action::ToggleReaction { .. })),
+        "clicking a reaction item did not emit its action"
+    );
 }

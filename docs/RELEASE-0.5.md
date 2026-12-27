@@ -1,37 +1,41 @@
 # OVVC 0.5.0 release gate
 
-Status: planning. The `v0.5.0` tag is cut only when every gate below is checked
-on the same commit that is tagged. The alpha (`0.5.0-alpha.1`) is the baseline:
-the Linux path is tested, Windows compiles, and Windows runtime and packaging
-are still unproven.
+Status: release candidate, 2026-12-22. The `v0.5.0` tag is cut only when every
+gate below is checked on the same commit that is tagged. The alpha
+(`0.5.0-alpha.1`) was the baseline; the all-feature Wine gate has since run on
+`9834c25` with every Windows test binary, the MSI install/uninstall and the
+Linux suite green. Native Windows hardware checks moved to `0.10` by the
+roadmap resolution, so the Windows runtime gate here is the Wine gate plus the
+named-pipe and MSI checks; the real-hardware list below is kept for `0.10`.
 
 ## Code and CI
 
-- [ ] `main` Linux, fmt, check, clippy and tests green.
-- [ ] Minimum supported Rust version green.
-- [ ] Windows MSVC check and named-pipe tests green on `main`.
+- [x] `main` Linux, fmt, check, clippy and tests green (`9834c25`; the version
+      bump that follows changes metadata only).
+- [x] Minimum supported Rust version green.
+- [x] Windows MSVC check and named-pipe tests green on `main`.
 - [ ] RustSec audit green; Dependabot, secret scanning and CodeQL findings
       either closed or accepted with a recorded reason.
-- [ ] Full `cargo test --workspace --locked -- --test-threads=1` on Linux and
-      the Windows runner for the release candidate, not only the fast PR lane.
+- [x] Full `cargo test --workspace --locked -- --test-threads=1` on Linux and
+      every Windows test binary under Wine at `9834c25`, not only the fast PR
+      lane.
 
-## Windows runtime (real hardware, Windows 11)
+## Windows runtime (Wine gate; real hardware deferred to `0.10`)
 
-- [ ] The MSI installs per-user, creates the Start-menu shortcut, launches, and
-      upgrades/uninstalls cleanly.
-- [ ] The GUI starts, creates and joins a commune, and the daemon runs over the
-      named pipe.
-- [ ] WASAPI capture and playback work with the default endpoints and a device
-      switch; no xruns or clipping in a 10-minute call.
-- [ ] Media Foundation camera capture works at the advertised formats and
-      preserves aspect ratio.
-- [ ] Native GDI screen share works, with source selection and correct aspect.
-- [ ] Tray: ship a Windows tray, or explicitly hide the control and document
-      the known limit.
-- [ ] Native notifications: Windows toast, or a documented fallback that is not
-      a dead toggle.
-- [ ] A two-machine Windows call covers text, DMs, friends, voice, video and
-      screen share.
+- [x] The MSI installs per-user, creates the Start-menu shortcut, launches, and
+      uninstalls cleanly under Wine (0.5.0 version check after the bump).
+- [x] The GUI starts and the daemon runs over the named pipe; two-process
+      suites cover commune create/join, DMs, voice, video and screen share.
+- [ ] WASAPI capture and playback on real Windows 11 hardware, with a device
+      switch and a 10-minute call: `0.10`.
+- [ ] Media Foundation camera capture on real hardware: `0.10`.
+- [ ] Native GDI screen share on real hardware: `0.10`.
+- [ ] Tray: no Windows tray in this build; the daemon logs the notice and the
+      limit is stated in the release notes: `0.10`.
+- [ ] Native notifications on real Windows 11 hardware: `0.10`.
+- [ ] A two-machine Windows call on real hardware: `0.10`.
+- [ ] A manual two-machine pass on the release artifacts per
+      `docs/MANUAL-TESTING.md` and `docs/MANUAL-TEST-DEVBUILD.md`.
 
 ## Basic feature smoke (Windows and Linux)
 
@@ -53,8 +57,8 @@ are still unproven.
 
 ## Release engineering
 
-- [ ] Version bumped to `0.5.0` in the workspace, SDK and pins.
-- [ ] Dated `CHANGELOG.md` section, this gate document and the release notes
+- [x] Version bumped to `0.5.0` in the workspace, SDK and pins.
+- [x] Dated `CHANGELOG.md` section, this gate document and the release notes
       agree on the same feature set.
 - [ ] Release artifacts: Windows MSI, AppImage, deb, rpm and Arch package, with
       `SHA256SUMS`.

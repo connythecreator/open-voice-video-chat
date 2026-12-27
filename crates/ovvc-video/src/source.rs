@@ -87,6 +87,16 @@ impl SourceInfo {
     }
 }
 
+/// Convert a frame interval (seconds per frame) into a frame rate.
+///
+/// V4L2 reports `params.interval` as a fraction of a second, so a 30 fps
+/// camera returns `1/30`. `SourceInfo` stores frames per second, so the
+/// numerator and denominator swap. Keeping the interval in place made a
+/// 30 fps camera read as 1/30 fps and the encoder wait seconds per frame.
+pub const fn rate_from_interval(interval_num: u32, interval_den: u32) -> (u32, u32) {
+    (interval_den, interval_num)
+}
+
 /// A live frame producer. `next_frame` returns `None` when the source ends.
 pub trait VideoSource {
     fn info(&self) -> &SourceInfo;
@@ -212,7 +222,7 @@ impl VideoSource for SyntheticSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraSettings, SourceKind, SyntheticSource, VideoSource};
+    use super::{CameraSettings, SourceKind, SyntheticSource, VideoSource, rate_from_interval};
 
     #[test]
     fn camera_settings_validate_size_and_rate() {
@@ -284,5 +294,13 @@ mod tests {
         assert!(source.next_frame().expect("frame").is_some());
         assert!(source.next_frame().expect("frame").is_some());
         assert!(source.next_frame().expect("frame").is_none());
+    }
+
+    #[test]
+    fn a_frame_interval_becomes_a_frame_rate() {
+        assert_eq!(rate_from_interval(1, 30), (30, 1));
+        assert_eq!(rate_from_interval(1, 15), (15, 1));
+        assert_eq!(rate_from_interval(1, 5), (5, 1));
+        assert_eq!(rate_from_interval(1001, 30_000), (30_000, 1001));
     }
 }

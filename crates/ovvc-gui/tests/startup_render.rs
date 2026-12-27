@@ -91,7 +91,9 @@ fn a_policy_failure_renders_before_any_commune_stage() {
     let now = Instant::now();
     let mut startup = Startup::new(Plugins { allowed: 2 }, now);
     render(&mut startup, &AppState::new(), [420.0, 310.0], now);
-    assert_eq!(startup.done_count(), 2);
+    // settings is the only finished row: the policy stops the plugin stage
+    // before the commune can start, and there is no data row to count.
+    assert_eq!(startup.done_count(), 1);
 }
 
 struct Loader {

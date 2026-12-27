@@ -1880,7 +1880,7 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
 
-    run.click_label_or_fail("[e] edit profile");
+    run.click_label_or_fail("edit profile");
     assert!(run.state().profile_editing);
 
     // The dialogue is centred, so give its async rows a few frames to settle
@@ -1904,7 +1904,7 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.step();
     run.type_text("not a link");
     run.step();
-    run.click_label_or_fail("[ save ]");
+    run.click_label_or_fail("save");
     assert!(
         run.state().profile_editing,
         "an invalid draft must stay editable"
@@ -1934,7 +1934,7 @@ fn profile_edit_rejects_an_invalid_link_and_saves_a_valid_one() {
     run.step();
     run.type_text("https://example.com/fuzz");
     run.step();
-    run.click_label_or_fail("[ save ]");
+    run.click_label_or_fail("save");
     assert_eq!(run.fake.borrow().set_profile_calls, 1);
     assert_eq!(
         run.fake.borrow().last_profile_links,
@@ -1985,7 +1985,7 @@ fn switching_commune_closes_the_profile_and_its_draft() {
     run.fake.borrow_mut().profile_delay = 0;
     run.open_profile("Conleth (you)");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[e] edit profile");
+    run.click_label_or_fail("edit profile");
     run.type_text("a draft that will be thrown away");
     run.step();
     assert!(run.state().profile_editing);
@@ -2024,7 +2024,7 @@ fn opens_a_dm_from_a_profile_selects_it_and_sends_a_message() {
     run.fake.borrow_mut().dm_delay = 1;
     run.open_profile("Ada");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ message ]");
+    run.click_label_or_fail("message");
     run.wait_for("the direct conversation", |state| {
         // The profile action opens the dm page and leaves the commune alone.
         state.dm.open && state.dm.selected == Some(DM_GUILD)
@@ -2068,7 +2068,7 @@ fn a_late_dm_reply_after_escape_does_not_open_the_conversation() {
     run.open_profile("Ada");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
     let before = run.state().selected_guild;
-    run.click_label_or_fail("[ message ]");
+    run.click_label_or_fail("message");
     run.press_escape();
     run.step();
     assert_eq!(run.state().dialog, Dialog::None);
@@ -2214,7 +2214,7 @@ fn your_own_profile_is_marked_you_and_shows_the_published_fields() {
         "your profile still shows pronouns: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text == "[e] edit profile"),
+        texts.iter().any(|text| text == "edit profile"),
         "your profile did not offer the edit action: {texts:?}"
     );
 }
@@ -2230,16 +2230,17 @@ fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
 
     let texts = run.visible_texts();
     let entry = run
-        .node_with_label("[dms]")
+        .node_with_label("direct messages")
         .unwrap_or_else(|| panic!("the [dms] entry; text: {texts:?}"));
     assert!(
         entry.rect.right() <= 1180.0,
-        "the [dms] entry was not in the top bar: {:?}",
+        "the direct-messages entry was not in the top bar: {:?}",
         entry.rect
     );
     assert!(
-        !texts.iter().any(|text| text == "direct messages"),
-        "the commune sidebar still has a direct messages section: {texts:?}"
+        entry.rect.left() > 216.0,
+        "the direct-messages entry is in the sidebar, not the top bar: {:?}",
+        entry.rect
     );
     assert!(
         !texts.iter().any(|text| text == "direct message with Ada"),
@@ -2254,7 +2255,7 @@ fn the_commune_has_a_dms_entry_and_no_sidebar_dm_rows() {
         channel.rect
     );
 
-    run.click_label_or_fail("[dms]");
+    run.click_label_or_fail("direct messages");
     assert!(
         run.state().dm.open,
         "the [dms] entry did not open the window"
@@ -2270,7 +2271,7 @@ fn a_direct_message_shows_the_peers_profile_on_the_page() {
 
     run.open_profile("Ada");
     run.wait_for("the fetched profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ message ]");
+    run.click_label_or_fail("message");
     run.wait_for("the dm page", |state| {
         state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
@@ -2303,7 +2304,7 @@ fn the_window_says_commune_and_never_says_guild() {
     run.assert_no_guild("the commune view");
     let texts = run.visible_texts();
     assert!(
-        texts.iter().any(|text| text.starts_with("commune:")),
+        texts.iter().any(|text| text.contains("The Commune")),
         "the status bar did not name the commune: {texts:?}"
     );
 
@@ -2352,7 +2353,7 @@ fn the_window_says_commune_and_never_says_guild() {
 
     run.open_profile("Ada");
     run.wait_for("Ada's profile", |state| state.profile.is_some());
-    run.click_label_or_fail("[ message ]");
+    run.click_label_or_fail("message");
     run.wait_for("the dm page", |state| {
         state.dm.open && state.dm.selected == Some(DM_GUILD)
     });
@@ -2468,7 +2469,7 @@ fn finishing_setup_creates_a_commune_and_opens_the_invite() {
         state.online_hint = None;
     }
     run.step();
-    run.click_label_or_fail("[>] finish");
+    run.click_label_or_fail("finish");
 
     // Finish closes setup, creates the commune, brings it online on the fixed
     // listen address and opens the invite without another click.

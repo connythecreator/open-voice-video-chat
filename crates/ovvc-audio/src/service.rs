@@ -8,8 +8,8 @@
 //!
 //! The loop runs at half a frame period. Each pass drains pending commands,
 //! captures and publishes one packet, mixes and plays whatever the peer
-//! jitter buffers have ready, and reports speaking changes. Once a second it
-//! publishes [`AudioStats`]. A [`AudioCommand::Stop`] closes the device, sends
+//! jitter buffers have ready, and reports speaking changes. Four times a second
+//! it publishes [`AudioStats`]. A [`AudioCommand::Stop`] closes the device, sends
 //! [`AudioEvent::Stopped`] and exits; a fatal error sends [`AudioEvent::Error`]
 //! and exits after closing the device. A refused [`AudioCommand::SetDevices`]
 //! also sends [`AudioEvent::Error`], but keeps the previous device and the
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use ovvc_core::{AuthorId, ChannelId, GuildId};
 use ovvc_media::call::CallId;
 use ovvc_media::packet::MediaPacket;
-use ovvc_media::{PeerQuality, ProfileSet, VoiceProfile};
+use ovvc_media::{PeerQuality, ProfileSet, VOICE_SPECTRUM_BANDS, VoiceProfile};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
@@ -30,8 +30,10 @@ use crate::backend::{BackendKind, EngineConfig, backend_candidates, build_backen
 use crate::engine::AudioEngine;
 use crate::error::{AudioError, Result};
 
-/// How often the service publishes [`AudioStats`].
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the service publishes [`AudioStats`]. The speaking meter reads
+/// the engine's smoothed bands from this sample, so a slower interval would
+/// make the indicator trail the voice it describes.
+const STATS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Packets a call will queue before further remote media is dropped.
 ///
@@ -226,7 +228,7 @@ pub enum AudioEvent {
     Media(MediaPacket),
     /// The speaking detector changed state.
     Speaking(bool),
-    /// Counters sampled once a second.
+    /// Counters sampled four times a second.
     Stats(AudioStats),
     /// The service stopped because of this error.
     Error(String),
@@ -234,7 +236,7 @@ pub enum AudioEvent {
     Stopped,
 }
 
-/// A one-second snapshot of the call.
+/// A short snapshot of the call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioStats {
     /// The backend that was actually opened: `"pipewire"`, `"null"` or
@@ -263,6 +265,8 @@ pub struct AudioStats {
     /// Root-mean-square level of the mixed samples since the previous stats
     /// event.
     pub rms: f32,
+    /// Log-spaced levels of the local microphone, lowest frequency first.
+    pub bands: [f32; VOICE_SPECTRUM_BANDS],
     /// The profile the microphone encoder currently targets.
     pub profile: VoiceProfile,
     /// The profiles this call may choose between.
@@ -918,6 +922,7 @@ fn collect_stats(
         latency_ms: backend.latency_ms,
         peak,
         rms,
+        bands: stats.bands,
         profile: stats.profile,
         allowed_profiles: stats.allowed_profiles,
         downlink_profile: stats.downlink_profile,

@@ -11,6 +11,7 @@ use ovvc_control::PresenceStatus;
 use ovvc_core::AuthorId;
 use ovvc_ipc::{FriendEntry, FriendState};
 
+use crate::components;
 use crate::metrics as m;
 use crate::state::{Action, AppState, FriendsSection};
 use crate::theme;
@@ -38,26 +39,29 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         })
         .cloned();
 
-    ui.horizontal(|ui| {
-        ui.label(
+    components::row(ui, |ui| {
+        components::label(
+            ui,
             egui::RichText::new("ovvc // dms")
                 .size(m::TYPE_READ)
                 .strong()
                 .color(t.bright),
         );
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(
-                    egui::RichText::new("[x]")
+        components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+            if components::add(
+                ui,
+                components::Button::new(
+                    egui::RichText::new("close")
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
-                ))
-                .on_hover_text(if state.dm.detached {
-                    "Return this page to the main window"
-                } else {
-                    "Close direct messages"
-                })
-                .clicked()
+                ),
+            )
+            .on_hover_text(if state.dm.detached {
+                "Return this page to the main window"
+            } else {
+                "Close direct messages"
+            })
+            .clicked()
             {
                 actions.push(if state.dm.detached {
                     Action::ReattachDmWindow
@@ -66,48 +70,54 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 });
             }
             if !state.dm.detached
-                && ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("[o] window")
+                && components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new("window")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
-                    ))
-                    .on_hover_text("Open direct messages in their own window")
-                    .clicked()
+                    ),
+                )
+                .on_hover_text("Open direct messages in their own window")
+                .clicked()
             {
                 actions.push(Action::DetachDmWindow);
             }
             if selected.is_some()
                 && state.dm.call_channel.is_none()
                 && state.supports_capability(ovvc_ipc::CAP_DM_CALL)
-                && ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("[call]")
+                && components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new("call")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
-                    ))
-                    .on_hover_text("Start a call in this conversation")
-                    .clicked()
+                    ),
+                )
+                .on_hover_text("Start a call in this conversation")
+                .clicked()
                 && let Some(guild_id) = state.dm.selected
             {
                 actions.push(Action::StartDmCall { guild_id });
             }
             if selected.is_some()
-                && ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("[search]")
+                && components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new("search")
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
-                    ))
-                    .on_hover_text("Search this conversation")
-                    .clicked()
+                    ),
+                )
+                .on_hover_text("Search this conversation")
+                .clicked()
             {
                 actions.push(Action::ToggleDmSearch);
             }
         });
     });
 
-    egui::Panel::bottom("dm-status")
+    components::Panel::bottom("dm-status")
         .exact_size(20.0)
         .frame(
             egui::Frame::new()
@@ -116,29 +126,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 .inner_margin(egui::Margin::symmetric(8, 1)),
         )
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(if state.connected {
-                        "net:online"
-                    } else {
-                        "net:offline"
-                    })
-                    .size(m::TYPE_MICRO)
-                    .color(if state.connected { t.green } else { t.red }),
+            components::centered_row(ui, |ui| {
+                components::label(
+                    ui,
+                    egui::RichText::new(if state.connected { "online" } else { "offline" })
+                        .size(m::TYPE_MICRO)
+                        .color(if state.connected { t.green } else { t.red }),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
-                let peers = state.online_peers();
-                ui.label(
-                    egui::RichText::new(if peers == 1 {
-                        "1 peer".to_string()
+                components::label(
+                    ui,
+                    egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted),
+                );
+                let count = state.online_peers();
+                components::label(
+                    ui,
+                    egui::RichText::new(if count == 1 {
+                        "1 person online".to_string()
                     } else {
-                        format!("{peers} peers")
+                        format!("{count} people online")
                     })
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
                 );
-                ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
-                ui.label(
+                components::label(
+                    ui,
+                    egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted),
+                );
+                components::label(
+                    ui,
                     egui::RichText::new("dms")
                         .size(m::TYPE_MICRO)
                         .color(t.muted),
@@ -149,8 +164,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if state.dm.call_channel.is_none()
                     && let Some(code) = dm_call_code(state)
                 {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
-                    ui.label(
+                    components::label(
+                        ui,
+                        egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted),
+                    );
+                    components::label(
+                        ui,
                         egui::RichText::new(format!("{} {}", code.id, code.title))
                             .size(m::TYPE_MICRO)
                             .color(t.red),
@@ -158,16 +177,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .on_hover_text("Diagnostics has the log");
                 }
                 if let Some(conversation) = &selected {
-                    ui.label(egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted));
-                    ui.label(
+                    components::label(
+                        ui,
+                        egui::RichText::new("|").size(m::TYPE_MICRO).color(t.muted),
+                    );
+                    components::label(
+                        ui,
                         egui::RichText::new(&conversation.peer.display_name)
                             .size(m::TYPE_MICRO)
                             .color(t.muted),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
                     if let Some(identity) = state.identity {
-                        ui.label(
+                        components::label(
+                            ui,
                             egui::RichText::new(format!("@{}", state.display_name(identity)))
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
@@ -177,7 +201,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             });
         });
 
-    egui::Panel::bottom("dm-composer")
+    components::Panel::bottom("dm-composer")
         .exact_size(66.0)
         .frame(
             egui::Frame::new()
@@ -187,32 +211,37 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         )
         .show(ui, |ui| {
             let mut send = false;
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(">").size(m::TYPE_LABEL).color(t.accent));
-                let response = ui.add_sized(
+            components::row(ui, |ui| {
+                components::label(
+                    ui,
+                    egui::RichText::new(">").size(m::TYPE_LABEL).color(t.accent),
+                );
+                let response = components::add_sized(
+                    ui,
                     [(ui.available_width() - 96.0).max(120.0), 26.0],
-                    egui::TextEdit::singleline(&mut state.dm.composer)
+                    components::TextField::singleline(&mut state.dm.composer)
                         .hint_text("message")
                         .desired_width(f32::INFINITY),
                 );
                 if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     send = true;
                 }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("[>] send")
-                                .size(m::TYPE_LABEL)
-                                .color(t.select_fg),
-                        )
-                        .fill(t.accent),
+                if components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new("send")
+                            .size(m::TYPE_LABEL)
+                            .color(t.select_fg),
                     )
-                    .clicked()
+                    .fill(t.accent),
+                )
+                .clicked()
                 {
                     send = true;
                 }
             });
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new("enter: send  shift+enter: newline")
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -246,7 +275,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         let muted = state.voice.muted;
         let deafened = state.voice.deafened;
         let push_to_talk = state.voice.push_to_talk;
-        egui::Panel::bottom("dm-call")
+        components::Panel::bottom("dm-call")
             .exact_size(54.0)
             .frame(
                 egui::Frame::new()
@@ -255,28 +284,32 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                components::row(ui, |ui| {
                     if joined {
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new("[x] leave call")
+                        if components::add(
+                            ui,
+                            components::Button::new(
+                                egui::RichText::new("leave call")
                                     .size(m::TYPE_SMALL)
                                     .color(t.select_fg),
-                            ))
-                            .clicked()
+                            ),
+                        )
+                        .clicked()
                         {
                             actions.push(Action::DmVoiceLeave {
                                 guild_id,
                                 channel_id,
                             });
                         }
-                    } else if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("[ join call ]")
+                    } else if components::add(
+                        ui,
+                        components::Button::new(
+                            egui::RichText::new("join call")
                                 .size(m::TYPE_SMALL)
                                 .color(t.select_fg),
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         actions.push(Action::DmVoiceJoin {
                             guild_id,
@@ -295,33 +328,39 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                             push_to_talk,
                         });
                     };
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(if muted { "[muted]" } else { "[mute]" })
+                    if components::add(
+                        ui,
+                        components::Button::new(
+                            egui::RichText::new(if muted { "muted" } else { "mute" })
                                 .size(m::TYPE_MICRO)
                                 .color(if muted { t.yellow } else { t.muted }),
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         set_flag(actions, !muted, deafened, push_to_talk);
                     }
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(if deafened { "[deafened]" } else { "[deafen]" })
+                    if components::add(
+                        ui,
+                        components::Button::new(
+                            egui::RichText::new(if deafened { "deafened" } else { "deafen" })
                                 .size(m::TYPE_MICRO)
                                 .color(if deafened { t.yellow } else { t.muted }),
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         set_flag(actions, muted, !deafened, push_to_talk);
                     }
-                    if ui
-                        .add(egui::Button::new(
-                            egui::RichText::new(if push_to_talk { "[ptt on]" } else { "[ptt]" })
+                    if components::add(
+                        ui,
+                        components::Button::new(
+                            egui::RichText::new(if push_to_talk { "ptt on" } else { "ptt" })
                                 .size(m::TYPE_MICRO)
                                 .color(if push_to_talk { t.green } else { t.muted }),
-                        ))
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         set_flag(actions, muted, deafened, !push_to_talk);
                     }
@@ -331,21 +370,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                             .iter()
                             .map(|member| state.display_name(member.author))
                             .collect();
-                        ui.label(
+                        components::label(
+                            ui,
                             egui::RichText::new(names.join(", "))
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
                     if let Some(audio) = &state.dm.call_audio {
-                        ui.label(
+                        components::label(
+                            ui,
                             egui::RichText::new(crate::ui::audio_status(audio).0)
                                 .size(m::TYPE_MICRO)
                                 .color(t.muted),
                         );
                     }
                     if let Some(code) = dm_call_code(state) {
-                        ui.label(
+                        components::label(
+                            ui,
                             egui::RichText::new(format!("{} {}", code.id, code.title))
                                 .size(m::TYPE_MICRO)
                                 .color(t.red),
@@ -359,18 +401,19 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
     let selected_peer = selected
         .as_ref()
         .map(|conversation| conversation.peer.author);
-    egui::Panel::left("dm-conversations")
+    components::Panel::left("dm-conversations")
         .exact_size(220.0)
         .resizable(false)
         .show(ui, |ui| {
             draw_friends_rail(ui, state, actions, selected_peer, &t);
         });
 
-    egui::Panel::right("dm-profile")
+    components::Panel::right("dm-profile")
         .exact_size(180.0)
         .resizable(false)
         .show(ui, |ui| {
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new("profile")
                     .size(m::TYPE_MICRO)
                     .strong()
@@ -385,13 +428,15 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     state.avatar_image(conversation.peer.author),
                     &t,
                 );
-                ui.label(
+                components::label(
+                    ui,
                     egui::RichText::new(&conversation.peer.display_name)
                         .size(m::TYPE_READ)
                         .strong()
                         .color(t.bright),
                 );
-                ui.label(
+                components::label(
+                    ui,
                     egui::RichText::new(presence_line(
                         state.presence_for(conversation.peer.author),
                     ))
@@ -405,8 +450,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                     .map(|message| message.attachments.len())
                     .sum::<usize>();
                 if media > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("[media] {media} files"))
+                    components::label(
+                        ui,
+                        egui::RichText::new(format!("media · {media} files"))
                             .size(m::TYPE_SMALL)
                             .color(t.muted),
                     );
@@ -414,16 +460,18 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             }
         });
 
-    egui::CentralPanel::default().show(ui, |ui| {
+    components::CentralPanel::default().show(ui, |ui| {
         let Some(conversation) = &selected else {
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.0);
-                ui.label(
+            components::centered_column(ui, |ui| {
+                components::space(ui, 24.0);
+                components::label(
+                    ui,
                     egui::RichText::new("select a friend or conversation")
                         .size(m::TYPE_BODY_READ)
                         .color(t.muted),
                 );
-                ui.label(
+                components::label(
+                    ui,
                     egui::RichText::new("accepted friends open a direct message from the rail")
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
@@ -432,14 +480,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
             return;
         };
         let guild_id = conversation.guild.id;
-        ui.horizontal(|ui| {
-            ui.label(
+        components::row(ui, |ui| {
+            components::label(
+                ui,
                 egui::RichText::new(&conversation.peer.display_name)
                     .size(m::TYPE_BODY_READ)
                     .strong()
                     .color(t.bright),
             );
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new(presence_line(state.presence_for(conversation.peer.author)))
                     .size(m::TYPE_SMALL)
                     .color(t.muted),
@@ -447,22 +497,25 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
         });
         if state.dm.search_open {
             let mut run = false;
-            ui.horizontal(|ui| {
-                let response = ui.add_sized(
+            components::row(ui, |ui| {
+                let response = components::add_sized(
+                    ui,
                     [(ui.available_width() - 86.0).max(120.0), 22.0],
-                    egui::TextEdit::singleline(&mut state.dm.search_query)
+                    components::TextField::singleline(&mut state.dm.search_query)
                         .hint_text("search this conversation"),
                 );
                 if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                     run = true;
                 }
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("[>] find")
+                if components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new("find")
                             .size(m::TYPE_SMALL)
                             .color(t.bright),
-                    ))
-                    .clicked()
+                    ),
+                )
+                .clicked()
                 {
                     run = true;
                 }
@@ -486,13 +539,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
 
         let jump = state.dm.jump_to;
         let mut jump_rect = None;
-        egui::ScrollArea::vertical()
+        components::Scroll::vertical()
             .id_salt("dm-transcript")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for message in &state.dm.messages {
-                    let response = ui.scope(|ui| {
+                    let response = components::scope(ui, |ui| {
                         crate::ui::message_row(
                             ui,
                             state,
@@ -510,7 +563,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, actions: &mut Vec<Action>) 
                 if let Some(rect) = jump_rect {
                     // A search hit lands on its message instead of leaving the
                     // reader at the bottom of the conversation.
-                    ui.scroll_to_rect(rect, Some(Align::Center));
+                    components::scroll_to_rect(ui, rect, Some(Align::Center));
                 }
             });
         if jump_rect.is_some() {
@@ -546,7 +599,8 @@ fn draw_friends_rail(
     selected_peer: Option<AuthorId>,
     t: &theme::Palette,
 ) {
-    ui.label(
+    components::label(
+        ui,
         egui::RichText::new("friends")
             .size(m::TYPE_MICRO)
             .strong()
@@ -554,8 +608,8 @@ fn draw_friends_rail(
     );
     let current = state.dm.friends_section;
     let mut chosen = current;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+    components::wrapped_row(ui, |ui| {
+        components::row_gap(ui, 2.0);
         for section in FriendsSection::ALL {
             if option_button(
                 ui,
@@ -573,16 +627,17 @@ fn draw_friends_rail(
     if chosen != current {
         state.dm.friends_section = chosen;
     }
-    ui.separator();
+    components::separator(ui);
 
     let section = state.dm.friends_section;
     let rows = state.friends_in_section(section);
-    egui::ScrollArea::vertical()
+    components::Scroll::vertical()
         .id_salt("friends-rail")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if rows.is_empty() {
-                ui.label(
+                components::label(
+                    ui,
                     egui::RichText::new(empty_section_line(section))
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
@@ -634,10 +689,14 @@ fn draw_friend_row(
     };
 
     if entry.state != FriendState::Friends {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&name).size(m::TYPE_LABEL).color(t.text));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
+        components::row(ui, |ui| {
+            components::label(
+                ui,
+                egui::RichText::new(&name).size(m::TYPE_LABEL).color(t.text),
+            );
+            components::with_layout(ui, egui::Layout::right_to_left(Align::Center), |ui| {
+                components::label(
+                    ui,
                     egui::RichText::new(entry.state.label())
                         .size(m::TYPE_MICRO)
                         .color(match entry.state {
@@ -657,17 +716,17 @@ fn draw_friend_row(
             let presence = friend_presence_line(state, entry.author, status);
             let is_selected = selected_peer == Some(entry.author);
             let label = format!("{name}\n{presence}");
-            let mut button = egui::Button::new(
+            let mut button = components::Button::new(
                 egui::RichText::new(label)
                     .size(m::TYPE_SMALL)
-                    .color(if is_selected { t.select_fg } else { t.text }),
+                    .color(if is_selected { t.bright } else { t.text }),
             )
             .frame(false);
             if is_selected {
-                button = button.fill(t.select_bg);
+                button = button.fill(t.accent_dim);
             }
             let enabled = is_selected || conversation_for(state, entry.author).is_some() || shared;
-            let response = ui.add_enabled(enabled, button);
+            let response = components::add_enabled(ui, enabled, button);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_role(egui::accesskit::Role::Button);
                 node.set_label(format!("{name}, {presence}"));
@@ -690,8 +749,8 @@ fn draw_friend_row(
             {
                 actions.push(action);
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 4.0);
                 if rail_action(
                     ui,
                     "remove",
@@ -723,13 +782,14 @@ fn draw_friend_row(
             });
         }
         FriendState::Incoming => {
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new("incoming request")
                     .size(m::TYPE_MICRO)
                     .color(t.bright),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            components::wrapped_row(ui, |ui| {
+                components::row_gap(ui, 4.0);
                 if rail_action(
                     ui,
                     "accept",
@@ -763,7 +823,8 @@ fn draw_friend_row(
             });
         }
         FriendState::Outgoing => {
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new("pending request")
                     .size(m::TYPE_MICRO)
                     .color(t.bright),
@@ -785,7 +846,8 @@ fn draw_friend_row(
             }
         }
         FriendState::Blocked => {
-            ui.label(
+            components::label(
+                ui,
                 egui::RichText::new("blocked locally")
                     .size(m::TYPE_MICRO)
                     .color(t.muted),
@@ -806,7 +868,7 @@ fn draw_friend_row(
         }
         FriendState::None => {}
     }
-    ui.add_space(2.0);
+    components::space(ui, 2.0);
 }
 
 /// The direct conversation that already exists for `author`, if any.
@@ -865,15 +927,17 @@ fn draw_conversations(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.add_space(6.0);
-    ui.label(
+    components::space(ui, 6.0);
+    components::label(
+        ui,
         egui::RichText::new("conversations")
             .size(m::TYPE_MICRO)
             .strong()
             .color(t.accent),
     );
     if state.dm.conversations.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new("no direct conversations yet.")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -889,16 +953,16 @@ fn draw_conversations(
         if unread > 0 {
             label.push_str(&format!(" [{unread}]"));
         }
-        let mut button = egui::Button::new(
+        let mut button = components::Button::new(
             egui::RichText::new(label)
                 .size(m::TYPE_LABEL)
-                .color(if is_selected { t.select_fg } else { t.text }),
+                .color(if is_selected { t.bright } else { t.text }),
         )
         .frame(false);
         if is_selected {
-            button = button.fill(t.select_bg);
+            button = button.fill(t.accent_dim);
         }
-        let response = ui.add_sized([ui.available_width(), 22.0], button);
+        let response = components::add_sized(ui, [ui.available_width(), 22.0], button);
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_role(egui::accesskit::Role::Button);
             node.set_label(format!("open conversation with {name}"));
@@ -922,16 +986,18 @@ fn draw_add_from_commune(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.add_space(6.0);
-    ui.separator();
-    ui.label(
+    components::space(ui, 6.0);
+    components::separator(ui);
+    components::label(
+        ui,
         egui::RichText::new("add from this commune")
             .size(m::TYPE_MICRO)
             .strong()
             .color(t.accent),
     );
     let Some(guild_id) = state.selected_guild else {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new(
                 "select a commune first; a request must travel through one you share",
             )
@@ -941,7 +1007,8 @@ fn draw_add_from_commune(
         return;
     };
     if state.is_direct_guild(guild_id) {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new("open a commune to add one of its members")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -966,7 +1033,8 @@ fn draw_add_from_commune(
         }
     }
     if candidates.is_empty() {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new("every current member is already a friend, request or block")
                 .size(m::TYPE_SMALL)
                 .color(t.muted),
@@ -975,9 +1043,12 @@ fn draw_add_from_commune(
     }
     for author in candidates {
         let name = state.display_name(author);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(egui::RichText::new(&name).size(m::TYPE_SMALL).color(t.text));
+        components::wrapped_row(ui, |ui| {
+            components::row_gap(ui, 4.0);
+            components::label(
+                ui,
+                egui::RichText::new(&name).size(m::TYPE_SMALL).color(t.text),
+            );
             if rail_action(
                 ui,
                 "add friend",
@@ -995,8 +1066,8 @@ fn draw_add_from_commune(
     }
 }
 
-/// A compact `[ label ]` action in the rail with an explicit AccessKit name and
-/// the reason when it is refused.
+/// A compact action in the rail with an explicit AccessKit name and the
+/// reason when it is refused.
 fn rail_action(
     ui: &mut egui::Ui,
     label: &str,
@@ -1005,10 +1076,11 @@ fn rail_action(
     reason: &str,
     t: &theme::Palette,
 ) -> bool {
-    let text = format!("[ {label} ]");
-    let response = ui.add_enabled(
+    let text = label.to_string();
+    let response = components::add_enabled(
+        ui,
         enabled,
-        egui::Button::new(
+        components::Button::new(
             egui::RichText::new(text)
                 .size(m::TYPE_MICRO)
                 .color(if enabled { t.bright } else { t.faint }),
@@ -1031,24 +1103,27 @@ fn draw_dm_hits(
     actions: &mut Vec<Action>,
     t: &theme::Palette,
 ) {
-    ui.add_space(4.0);
-    ui.label(
+    components::space(ui, 4.0);
+    components::label(
+        ui,
         egui::RichText::new(format!("{} results", state.dm.search_hits.len()))
             .size(m::TYPE_SMALL)
             .color(t.muted),
     );
     if state.dm.search_more {
-        ui.label(
+        components::label(
+            ui,
             egui::RichText::new("older messages were not searched")
                 .size(m::TYPE_MICRO)
                 .color(t.muted),
         );
     }
-    egui::ScrollArea::vertical()
+    components::Scroll::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if state.dm.searching {
-                ui.label(
+                components::label(
+                    ui,
                     egui::RichText::new("-- searching --")
                         .size(m::TYPE_SMALL)
                         .color(t.muted),
@@ -1058,22 +1133,22 @@ fn draw_dm_hits(
             for hit in &state.dm.search_hits {
                 let name = state.display_name(hit.event.body.author);
                 let preview = crate::markdown::plain(&hit.body).replace('\n', " ");
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new(format!("<{name}>\n  {preview}"))
-                                .size(m::TYPE_LABEL)
-                                .color(t.text),
-                        )
-                        .frame(false)
-                        .wrap(),
+                if components::add(
+                    ui,
+                    components::Button::new(
+                        egui::RichText::new(format!("<{name}>\n  {preview}"))
+                            .size(m::TYPE_LABEL)
+                            .color(t.text),
                     )
-                    .clicked()
+                    .frame(false)
+                    .wrap(),
+                )
+                .clicked()
                     && let Ok(event_id) = hit.event.id()
                 {
                     actions.push(Action::OpenDmSearchHit { event_id });
                 }
-                ui.separator();
+                components::separator(ui);
             }
         });
 }

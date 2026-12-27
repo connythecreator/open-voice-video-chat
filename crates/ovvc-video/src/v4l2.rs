@@ -105,7 +105,12 @@ impl V4l2Camera {
         };
         let (frame_rate_num, frame_rate_den) = params
             .as_ref()
-            .map(|params| (params.interval.numerator, params.interval.denominator))
+            .map(|params| {
+                crate::source::rate_from_interval(
+                    params.interval.numerator,
+                    params.interval.denominator,
+                )
+            })
             .filter(|(num, den)| *num > 0 && *den > 0)
             .unwrap_or((settings.frame_rate, 1));
         let info = SourceInfo {

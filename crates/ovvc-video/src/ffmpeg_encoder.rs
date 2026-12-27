@@ -888,24 +888,87 @@ pub struct AutoEncoder {
     detail: String,
 }
 
+/// Whether FFmpeg names this codec as a platform hardware encoder.
+fn is_hardware_codec(codec: &str) -> bool {
+    ["_vaapi", "_qsv", "_nvenc", "_amf", "_videotoolbox"]
+        .iter()
+        .any(|suffix| codec.ends_with(suffix))
+}
+
+/// Whether this encoder must prove it can encode before it is selected.
+///
+/// A hardware encoder is the only one that depends on a device node and a
+/// driver stack that FFmpeg cannot validate until it runs. The daemon marks
+/// its hardware picks with extra arguments, so either signal is enough.
+fn needs_a_probe(settings: &FfmpegSettings) -> bool {
+    is_hardware_codec(&settings.codec) || !settings.extra_args.is_empty()
+}
+
+/// Feed one black frame to a fresh encoder and wait for a unit or an error.
+///
+/// A render node can exist while the driver behind it cannot initialise. The
+/// spawn succeeds and FFmpeg reports the failure only after it has parsed its
+/// arguments, so [`AutoEncoder::select`] must see the first access unit before
+/// it hands the encoder to a live capture. Without this probe the capture
+/// thread sends `Started`, the roster flag turns on, and the first frame kills
+/// the encoder, which turns the camera and screen share straight back off.
+fn hardware_encoder_works(
+    info: &SourceInfo,
+    settings: &FfmpegSettings,
+) -> std::result::Result<(), String> {
+    let mut encoder =
+        FfmpegEncoder::new(info, settings.clone()).map_err(|error| error.to_string())?;
+    let luma = info.width as usize * info.height as usize;
+    let chroma = luma / 4;
+    let mut data = vec![16u8; luma + 2 * chroma];
+    data[luma..].fill(128);
+    let frame = VideoFrame::new(info.width, info.height, PixelFormat::I420, data, 0)
+        .map_err(|error| error.to_string())?;
+    encoder
+        .encode(&frame, true)
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if encoder.packets.try_recv().is_ok() {
+            return Ok(());
+        }
+        if let Ok(error) = encoder.errors.try_recv() {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for the first encoded frame".to_string());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl AutoEncoder {
     pub fn select(info: &SourceInfo, settings: &FfmpegSettings) -> Result<Self> {
         let reason = if ffmpeg_supports_encoder(&settings.binary, &settings.codec) {
-            match FfmpegEncoder::new(info, settings.clone()) {
-                Ok(encoder) => {
-                    return Ok(Self {
-                        inner: Box::new(encoder),
-                        detail: format!("ffmpeg {}", settings.codec),
-                    });
-                }
-                Err(error) => format!("ffmpeg could not start: {error}"),
+            let usable = if needs_a_probe(settings) {
+                hardware_encoder_works(info, settings)
+            } else {
+                Ok(())
+            };
+            match usable {
+                Err(error) => format!("ffmpeg {} is not usable: {error}", settings.codec),
+                Ok(()) => match FfmpegEncoder::new(info, settings.clone()) {
+                    Ok(encoder) => {
+                        return Ok(Self {
+                            inner: Box::new(encoder),
+                            detail: format!("ffmpeg {}", settings.codec),
+                        });
+                    }
+                    Err(error) => format!("ffmpeg could not start: {error}"),
+                },
             }
         } else {
             format!("{} has no {} encoder", settings.binary, settings.codec)
         };
-        // A hardware encoder that cannot start must not drop the call to a
-        // different wire codec. Retry the software VP9 encoder that the video
-        // transport actually carries before considering the AV1 fallback.
+        // A hardware encoder that cannot start or cannot produce a frame must
+        // not drop the call to a different wire codec. Retry the software VP9
+        // encoder that the video transport actually carries before considering
+        // the AV1 fallback.
         if settings.codec != "libvpx-vp9" {
             let mut software = settings.clone();
             software.codec = "libvpx-vp9".to_string();
@@ -985,8 +1048,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{
-        FfmpegEncoder, FfmpegSettings, FrameJob, FrameQueue, PushResult, TimedFrame, av1_keyframe,
-        ffmpeg_supports_encoder, gop_frames, latency_p50, read_ivf, vp9_keyframe,
+        AutoEncoder, FfmpegEncoder, FfmpegSettings, FrameJob, FrameQueue, PushResult, TimedFrame,
+        av1_keyframe, ffmpeg_supports_encoder, gop_frames, latency_p50, read_ivf, vp9_keyframe,
     };
     use crate::Result;
     use crate::frame::{PixelFormat, VideoFrame};
@@ -1191,6 +1254,43 @@ mod tests {
         assert!(bytes > 16, "ffmpeg produced only {bytes} bytes");
         let stats = pipeline.encoder().stats();
         assert!(stats.encoded >= packets as u64);
+    }
+
+    #[test]
+    fn an_unusable_hardware_encoder_falls_back_to_software_vp9() {
+        // A render node can exist while the VAAPI stack behind it cannot open.
+        // The hardware selection must prove the encoder actually produces a
+        // frame, or a camera and a screen share both start and then die on
+        // their first encode.
+        let settings = FfmpegSettings {
+            codec: "vp9_vaapi".to_string(),
+            extra_args: vec![
+                "-vaapi_device".to_string(),
+                "/nonexistent/ovvc-renderD999".to_string(),
+                "-vf".to_string(),
+                "format=nv12,hwupload".to_string(),
+            ],
+            ..FfmpegSettings::default()
+        };
+        if !ffmpeg_supports_encoder(&settings.binary, &settings.codec) {
+            eprintln!("skipping: ffmpeg does not provide {}", settings.codec);
+            return;
+        }
+        let source = SyntheticSource::camera(64, 64).with_frames(8);
+        let info = *source.info();
+        let encoder = AutoEncoder::select(&info, &settings).expect("select an encoder");
+        assert!(
+            encoder.detail().contains("libvpx-vp9"),
+            "an unusable hardware encoder was selected: {}",
+            encoder.detail()
+        );
+        let mut pipeline = VideoPipeline::new(source, encoder);
+        let mut packets = 0;
+        while let Some(packet) = pipeline.next_packet().expect("encode") {
+            assert_eq!(packet.codec, "vp9");
+            packets += 1;
+        }
+        assert!(packets > 0, "the software encoder produced no packet");
     }
 
     #[test]

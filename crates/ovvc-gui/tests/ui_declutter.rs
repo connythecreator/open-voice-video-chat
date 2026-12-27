@@ -9,9 +9,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Every word or fragment that used to be shown and must not come back.
-const FORBIDDEN: [&str; 12] = [
+const FORBIDDEN: [&str; 18] = [
     "e2ee",
     "epoch",
+    "net:online",
+    "net:offline",
+    "identity key",
+    "peer-to-peer",
+    "signed logs",
+    "tui",
     "trust signed",
     "rtt=",
     "lost=",

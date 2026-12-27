@@ -32,7 +32,6 @@ pub const HOLD: Duration = Duration::from_secs(1);
 /// The four startup stages, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
-    Data,
     Settings,
     Plugins,
     Commune,
@@ -40,17 +39,13 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 5] = [
-        Stage::Data,
-        Stage::Settings,
-        Stage::Plugins,
-        Stage::Commune,
-        Stage::Dms,
-    ];
+    /// The four rows the shipped loader frame names. A data-layout upgrade is
+    /// not a row of its own: the board shows four stages, so the upgrade is
+    /// reported in the subtitle and the log while the commune row is active.
+    pub const ALL: [Stage; 4] = [Stage::Settings, Stage::Plugins, Stage::Commune, Stage::Dms];
 
     pub fn label(self) -> &'static str {
         match self {
-            Stage::Data => "data",
             Stage::Settings => "settings",
             Stage::Plugins => "plugins",
             Stage::Commune => "commune",
@@ -60,7 +55,6 @@ impl Stage {
 
     pub fn index(self) -> usize {
         match self {
-            Stage::Data => 4,
             Stage::Settings => 0,
             Stage::Plugins => 1,
             Stage::Commune => 2,
@@ -143,7 +137,7 @@ pub struct Progress {
 }
 
 pub struct Startup {
-    stages: [StageState; 5],
+    stages: [StageState; 4],
     log: Vec<LogEntry>,
     started: Instant,
     active_since: Instant,
@@ -177,13 +171,15 @@ pub struct Startup {
     /// The data layout this start upgraded from, when the startup window
     /// detected an older directory before the daemon opened it.
     data_from: Option<u32>,
+    /// A store upgrade is in progress. The board has no data row, so this
+    /// drives the subtitle and the log instead of a fifth stage.
+    migrating: bool,
 }
 
 impl Startup {
     pub fn new(plugins: Plugins, now: Instant) -> Self {
         let mut startup = Self {
             stages: [
-                StageState::Pending,
                 StageState::Pending,
                 StageState::Pending,
                 StageState::Pending,
@@ -211,11 +207,11 @@ impl Startup {
             channel_count: 0,
             settings_ready: true,
             data_from: None,
+            migrating: false,
         };
         startup.log_ok("settings", "loaded profile, theme, audio and network");
         startup.log_ok("settings", "settings applied without errors");
         startup.stages[Stage::Settings.index()] = StageState::Done("ready".to_string());
-        startup.stages[Stage::Data.index()] = StageState::Done("ready".to_string());
         startup.scan_plugins();
         if startup.failure.is_none() {
             startup.stages[Stage::Commune.index()] = StageState::Active;
@@ -234,7 +230,7 @@ impl Startup {
         let mut startup = Self::new(plugins, now);
         if migrating {
             startup.data_from = from;
-            startup.stages[Stage::Data.index()] = StageState::Active;
+            startup.migrating = true;
             startup.log_info("data", "updating your data");
         }
         startup
@@ -254,6 +250,11 @@ impl Startup {
         startup.opened_at = Some(now);
         startup.details = false;
         startup
+    }
+
+    /// A store upgrade is running under the commune row.
+    pub fn migrating(&self) -> bool {
+        self.migrating
     }
 
     pub fn stage(&self, stage: Stage) -> &StageState {
@@ -373,12 +374,12 @@ impl Startup {
             Message::Reply { tag, result } => self.observe_reply(tag, result, now),
             Message::DaemonState(state) => {
                 if state.connected {
-                    if matches!(self.stage(Stage::Data), StageState::Active) {
+                    if self.migrating {
                         let detail = match self.data_from {
                             Some(version) => format!("updated from layout {version}"),
                             None => "updated".to_string(),
                         };
-                        self.stages[Stage::Data.index()] = StageState::Done(detail.clone());
+                        self.migrating = false;
                         self.log_ok("data", &detail);
                     }
                     self.log_ok("commune", "connected");
@@ -618,10 +619,6 @@ impl Startup {
                     self.log_info("commune", "retrying the commune sync");
                 }
             }
-            Stage::Data => {
-                self.stages[Stage::Data.index()] = StageState::Active;
-                self.log_info("data", "retrying the data update");
-            }
             Stage::Commune => {
                 self.identity = false;
                 self.guild_count = None;
@@ -698,7 +695,7 @@ impl Startup {
 
     fn scan_plugins(&mut self) {
         if self.plugins.allowed == 0 {
-            self.stages[Stage::Plugins.index()] = StageState::Done("0 allowed".to_string());
+            self.stages[Stage::Plugins.index()] = StageState::Done("none".to_string());
             self.log_ok("plugins", "policy allows no plugins");
             return;
         }
@@ -951,7 +948,7 @@ mod tests {
         );
         assert_eq!(
             startup.stage(Stage::Plugins),
-            &StageState::Done("0 allowed".into())
+            &StageState::Done("none".into())
         );
         assert_eq!(startup.stage(Stage::Commune), &StageState::Active);
         assert_eq!(startup.stage(Stage::Dms), &StageState::Pending);
@@ -1285,7 +1282,14 @@ mod tests {
     fn a_data_update_is_visible_and_completes_on_connect() {
         let now = Instant::now();
         let mut startup = Startup::with_data(Plugins { allowed: 0 }, now, true, Some(0));
-        assert_eq!(startup.stage(Stage::Data), &StageState::Active);
+        assert!(startup.migrating());
+        assert!(
+            startup
+                .log()
+                .iter()
+                .any(|entry| entry.message.contains("updating your data")),
+            "the upgrade is announced in the log"
+        );
         startup.observe(
             &Message::DaemonState(ovvc_ipc::ConnectionState {
                 connected: true,
@@ -1293,21 +1297,24 @@ mod tests {
             }),
             now,
         );
-        match startup.stage(Stage::Data) {
-            StageState::Done(text) => assert!(text.contains("layout 0"), "{text}"),
-            other => panic!("data stage is {other:?}"),
-        }
+        assert!(!startup.migrating());
+        assert!(
+            startup
+                .log()
+                .iter()
+                .any(|entry| entry.message.contains("layout 0")),
+            "{:?}",
+            startup.log()
+        );
     }
 
     #[test]
     fn a_data_update_is_absent_when_the_layout_is_current() {
         let now = Instant::now();
         let startup = Startup::new(Plugins { allowed: 0 }, now);
-        assert_eq!(
-            startup.stage(Stage::Data),
-            &StageState::Done("ready".into())
-        );
-        assert_eq!(startup.done_count(), 3);
+        assert!(!startup.migrating());
+        // settings and plugins are done; commune is still syncing.
+        assert_eq!(startup.done_count(), 2);
     }
 
     #[test]

@@ -163,11 +163,11 @@ impl Palette {
         visuals.extreme_bg_color = self.input;
         visuals.code.bg_color = self.code_bg;
         visuals.override_text_color = Some(self.text);
-        // Draw text selection over the selection background: in the dark
-        // presets that is the accent (reverse video), while paper uses a light
-        // tint so its dark text stays readable when selected.
-        visuals.selection.bg_fill = self.select_bg;
-        visuals.selection.stroke = Stroke::new(1.0, self.bg);
+        // Draw selection as the dark selected-row fill with bright ink; the
+        // accent fill is reserved for primary actions, as the component board
+        // shows. Paper keeps its own light tint.
+        visuals.selection.bg_fill = self.accent_dim;
+        visuals.selection.stroke = Stroke::new(1.0, self.bright);
         visuals.hyperlink_color = self.cyan;
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_corner_radius = egui::CornerRadius::ZERO;
@@ -435,12 +435,26 @@ pub fn active(ctx: &egui::Context) -> Preset {
     if let Some(preset) = ctx.data(|data| data.get_temp::<Preset>(preset_id())) {
         return preset;
     }
+    matching_preset(ctx).unwrap_or_default()
+}
+
+/// Remember the preset a startup palette matches, so the picker shows the
+/// saved theme immediately instead of guessing from the colours each frame.
+///
+/// A custom theme that matches no preset is left unrecorded; [`active`] still
+/// reports Phosphor for it, which is the picker's documented fallback.
+pub fn remember_active(ctx: &egui::Context) {
+    if let Some(preset) = matching_preset(ctx) {
+        ctx.data_mut(|data| data.insert_temp(preset_id(), preset));
+    }
+}
+
+fn matching_preset(ctx: &egui::Context) -> Option<Preset> {
     let palette = base_palette(ctx);
     Preset::all()
         .iter()
         .copied()
         .find(|preset| matches_preset(&palette, *preset))
-        .unwrap_or_default()
 }
 
 fn matches_preset(palette: &Palette, preset: Preset) -> bool {

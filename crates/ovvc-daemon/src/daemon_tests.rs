@@ -604,6 +604,7 @@ async fn a_stale_stats_event_does_not_overwrite_the_new_service() {
         latency_ms: 20,
         peak: 0,
         rms: 0.0,
+        bands: [0.0; ovvc_media::VOICE_SPECTRUM_BANDS],
         profile: ovvc_media::VoiceProfile::Standard,
         allowed_profiles: ovvc_media::ProfileSet::OPUS,
         downlink_profile: None,
@@ -3240,5 +3241,60 @@ async fn social_dm_privacy_refuses_non_friends_and_blocked_peers() {
             .iter()
             .all(|entry| entry.author != carol.author_id()),
         "an ignored request leaves no relationship row"
+    );
+}
+
+fn auto_camera(rung: usize, now: Instant) -> AutoCamera {
+    AutoCamera {
+        rung,
+        last_step: now - Duration::from_secs(10),
+        good_since: None,
+    }
+}
+
+#[test]
+fn the_auto_camera_steps_down_when_the_rate_drops() {
+    let now = Instant::now();
+    let mut state = auto_camera(2, now);
+    assert_eq!(camera_decision(&mut state, 10.0, 20, now), Some(3));
+    assert_eq!(state.rung, 3);
+}
+
+#[test]
+fn the_auto_camera_steps_down_when_the_encoder_is_slow() {
+    let now = Instant::now();
+    let mut state = auto_camera(1, now);
+    assert_eq!(camera_decision(&mut state, 30.0, 140, now), Some(2));
+}
+
+#[test]
+fn the_auto_camera_climbs_only_after_a_steady_spell() {
+    let now = Instant::now();
+    let mut state = auto_camera(2, now);
+    assert_eq!(camera_decision(&mut state, 30.0, 20, now), None);
+    assert_eq!(
+        camera_decision(&mut state, 30.0, 20, now + Duration::from_secs(7)),
+        Some(1)
+    );
+    assert_eq!(state.rung, 1);
+}
+
+#[test]
+fn the_auto_camera_never_steps_below_the_smallest_rung() {
+    let now = Instant::now();
+    let mut state = auto_camera(CAMERA_LADDER.len() - 1, now);
+    assert_eq!(camera_decision(&mut state, 5.0, 200, now), None);
+    assert_eq!(state.rung, CAMERA_LADDER.len() - 1);
+}
+
+#[test]
+fn the_auto_camera_waits_out_the_cooldown_after_a_step() {
+    let now = Instant::now();
+    let mut state = auto_camera(1, now);
+    assert_eq!(camera_decision(&mut state, 5.0, 200, now), Some(2));
+    assert_eq!(camera_decision(&mut state, 5.0, 200, now), None);
+    assert_eq!(
+        camera_decision(&mut state, 5.0, 200, now + Duration::from_secs(3)),
+        Some(3)
     );
 }

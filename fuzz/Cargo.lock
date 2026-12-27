@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-audio"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "cpal",
  "libc",
@@ -3644,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-client-api"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "libp2p-identity",
@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-config"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "directories",
  "ovvc-core",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-control"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "ovvc-core",
@@ -3684,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-frontend"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-config",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-gui"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-ipc"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "directories",
  "libc",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-irc"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-media"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ovvc-core",
  "serde",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-nat"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "portmapper",
  "rand 0.8.8",
@@ -3808,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-net"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-remote"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-client-api",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-store"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ovvc-core",
  "postcard",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-theme"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ovvc-config",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "ovvc-video"
-version = "0.5.0-alpha.1"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "clap",

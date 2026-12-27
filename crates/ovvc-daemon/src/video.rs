@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ovvc_core::{ChannelId, GuildId};
 use ovvc_ipc::VideoSourceKind;
@@ -66,10 +66,11 @@ pub enum VideoServiceEvent {
         keyframe: bool,
         payload: Vec<u8>,
     },
-    /// The encoder's measured latency, so audio playback can be held back to
-    /// match it. Sent when the figure changes, not per frame.
+    /// The encoder's measured latency and the units it produced in the last
+    /// second, so the auto-optimiser can trade resolution for a steady rate.
     Stats {
         latency_ms: u64,
+        fps: f32,
     },
     Stopped,
     Error(String),
@@ -171,7 +172,8 @@ fn run(
             encoder: encoder_name,
         },
     )?;
-    let mut last_latency_ms = 0u64;
+    let mut stats_at = Instant::now();
+    let mut units_since_stats = 0u32;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -192,10 +194,7 @@ fn run(
         match pipeline.next_packet() {
             Ok(Some(packet)) => {
                 let latency_ms = pipeline.encoder().stats().last_latency_ms;
-                if latency_ms != last_latency_ms {
-                    last_latency_ms = latency_ms;
-                    send(events, config, VideoServiceEvent::Stats { latency_ms })?;
-                }
+                units_since_stats = units_since_stats.saturating_add(1);
                 send(
                     events,
                     config,
@@ -207,6 +206,13 @@ fn run(
                         payload: packet.payload,
                     },
                 )?;
+                let elapsed = stats_at.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    let fps = units_since_stats as f32 / elapsed.as_secs_f32();
+                    send(events, config, VideoServiceEvent::Stats { latency_ms, fps })?;
+                    stats_at = Instant::now();
+                    units_since_stats = 0;
+                }
             }
             Ok(None) => break,
             Err(error) => return Err(error.to_string()),
