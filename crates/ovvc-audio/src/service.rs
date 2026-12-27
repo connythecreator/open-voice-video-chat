@@ -8,7 +8,7 @@
 //!
 //! The loop runs at half a frame period. Each pass drains pending commands,
 //! captures and publishes one packet, mixes and plays whatever the peer
-//! jitter buffers have ready, and reports speaking changes. Ten times a second
+//! jitter buffers have ready, and reports speaking changes. Four times a second
 //! it publishes [`AudioStats`]. A [`AudioCommand::Stop`] closes the device, sends
 //! [`AudioEvent::Stopped`] and exits; a fatal error sends [`AudioEvent::Error`]
 //! and exits after closing the device. A refused [`AudioCommand::SetDevices`]
@@ -33,7 +33,7 @@ use crate::error::{AudioError, Result};
 /// How often the service publishes [`AudioStats`]. The speaking meter reads
 /// the engine's smoothed bands from this sample, so a slower interval would
 /// make the indicator trail the voice it describes.
-const STATS_INTERVAL: Duration = Duration::from_millis(100);
+const STATS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Packets a call will queue before further remote media is dropped.
 ///
@@ -228,7 +228,7 @@ pub enum AudioEvent {
     Media(MediaPacket),
     /// The speaking detector changed state.
     Speaking(bool),
-    /// Counters sampled ten times a second.
+    /// Counters sampled four times a second.
     Stats(AudioStats),
     /// The service stopped because of this error.
     Error(String),

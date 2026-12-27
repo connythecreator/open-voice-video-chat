@@ -29,7 +29,7 @@ pub struct VoiceUi {
     /// The call the user is in, when joined.
     pub snapshot: Option<VoiceSnapshot>,
     /// The daemon's audio counters for the local member's call. The daemon
-    /// samples them ten times a second while its audio service runs, so this is
+    /// samples them four times a second while its audio service runs, so this is
     /// `None` before the first sample and after the service stops.
     pub audio: Option<VoiceAudioStats>,
     /// The latest snapshot per channel in the selected guild. Sidebar counts
