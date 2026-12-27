@@ -841,40 +841,50 @@ pub enum StageTone {
 }
 
 impl StageTone {
-    /// The (marker and label, status) colours for this stage.
+    /// The (label, status) colours for this stage. The board keeps both in the
+    /// body colours and states the state with the drawn marker alone, so only
+    /// a failure moves the text off the body tone.
     pub fn colors(self, t: &Palette) -> (Color32, Color32) {
         match self {
-            StageTone::Done => (t.accent, t.muted),
-            StageTone::Active => (t.bright, t.text),
-            StageTone::Pending => (t.muted, t.muted),
             StageTone::Failed => (t.red, t.red),
+            StageTone::Done | StageTone::Active | StageTone::Pending => (t.text, t.muted),
+        }
+    }
+
+    /// The colour of the 12px state marker.
+    pub fn marker_color(self, t: &Palette) -> Color32 {
+        match self {
+            StageTone::Done | StageTone::Active => t.accent,
+            StageTone::Pending => t.muted,
+            StageTone::Failed => t.red,
         }
     }
 }
 
-/// One 18px stage line: an 11px marker and label on the left, a 10px status
-/// right-aligned.
-pub fn stage_row(
-    ui: &mut Ui,
-    marker: &str,
-    label: &str,
-    status: &str,
-    tone: StageTone,
-    t: &Palette,
-) -> Response {
+/// One 18px stage line: a drawn 12px state marker, the stage name, and a 12px
+/// status right-aligned.
+///
+/// The marker is a shape, not a bracket glyph: the board draws a circle-check
+/// for a finished stage, the animated loading grid for the running one, a
+/// hollow circle for a waiting one and a circled bang for a failed one.
+pub fn stage_row(ui: &mut Ui, label: &str, status: &str, tone: StageTone, t: &Palette) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
     // The row is painted, so give assistive technology the stage and its
     // status instead of leaving it as an unlabelled rectangle.
     ui.ctx().accesskit_node_builder(response.id, |builder| {
-        builder.set_label(format!("{marker} {label}"));
+        builder.set_label(label.to_string());
         builder.set_description(status.to_string());
     });
     if ui.is_rect_visible(rect) {
         let (label_color, status_color) = tone.colors(t);
+        let marker =
+            egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 3.0), egui::vec2(12.0, 12.0));
+        paint_stage_marker(ui, marker, tone, tone.marker_color(t), t);
+
         let painter = ui.painter();
         let label_galley = painter.layout_no_wrap(
-            format!("{marker} {label}"),
+            label.to_string(),
             FontId::monospace(m::TYPE_SMALL),
             label_color,
         );
@@ -883,7 +893,11 @@ pub fn stage_row(
             FontId::monospace(m::TYPE_MICRO),
             status_color,
         );
-        let label_pos = egui::pos2(rect.min.x, rect.center().y - label_galley.size().y / 2.0);
+        // The label starts 8px after the marker, like the board's row gap.
+        let label_pos = egui::pos2(
+            marker.max.x + 8.0,
+            rect.center().y - label_galley.size().y / 2.0,
+        );
         let status_pos = egui::pos2(
             rect.max.x - status_galley.size().x,
             rect.center().y - status_galley.size().y / 2.0,
@@ -892,6 +906,47 @@ pub fn stage_row(
         painter.galley(status_pos, status_galley, status_color);
     }
     response
+}
+
+/// Paint the 12px state marker for `tone` inside `rect`.
+fn paint_stage_marker(ui: &Ui, rect: egui::Rect, tone: StageTone, color: Color32, t: &Palette) {
+    match tone {
+        StageTone::Active => crate::loading::paint_grid(ui, rect, 3.0, t),
+        StageTone::Done => {
+            paint_circle(ui, rect, color);
+            let stroke = Stroke::new(1.0, color);
+            let c = rect.center();
+            ui.painter().line_segment(
+                [c + egui::vec2(-2.6, -0.2), c + egui::vec2(-0.8, 1.8)],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [c + egui::vec2(-0.8, 1.8), c + egui::vec2(2.8, -2.4)],
+                stroke,
+            );
+        }
+        StageTone::Pending => paint_circle(ui, rect, color),
+        StageTone::Failed => {
+            paint_circle(ui, rect, color);
+            let stroke = Stroke::new(1.0, color);
+            let c = rect.center();
+            ui.painter().line_segment(
+                [c + egui::vec2(0.0, -3.0), c + egui::vec2(0.0, 0.8)],
+                stroke,
+            );
+            ui.painter()
+                .circle_filled(c + egui::vec2(0.0, 2.6), 0.7, color);
+        }
+    }
+}
+
+/// A 1px circle inscribed in a 12px marker box.
+fn paint_circle(ui: &Ui, rect: egui::Rect, color: Color32) {
+    ui.painter().circle_stroke(
+        rect.center(),
+        rect.width() / 2.0 - 0.5,
+        Stroke::new(1.0, color),
+    );
 }
 
 /// A 26px title strip: a 12px brand on the left, a 10px note on the right and
@@ -1057,7 +1112,7 @@ mod tests {
             StageTone::Failed,
         ] {
             draw(|ui| {
-                let _ = stage_row(ui, "[x]", "network", "ready", tone, &t);
+                let _ = stage_row(ui, "network", "ready", tone, &t);
             });
         }
         draw(|ui| {
@@ -1068,10 +1123,17 @@ mod tests {
     #[test]
     fn stage_tones_pick_the_expected_colours() {
         let t = Palette::default();
-        assert_eq!(StageTone::Done.colors(&t), (t.accent, t.muted));
+        // The board keeps the stage name and its status in the body colours
+        // and states the state with the drawn marker alone.
+        assert_eq!(StageTone::Done.colors(&t), (t.text, t.muted));
+        assert_eq!(StageTone::Active.colors(&t), (t.text, t.muted));
+        assert_eq!(StageTone::Pending.colors(&t), (t.text, t.muted));
         assert_eq!(StageTone::Failed.colors(&t), (t.red, t.red));
-        assert_eq!(StageTone::Active.colors(&t), (t.bright, t.text));
-        assert_eq!(StageTone::Pending.colors(&t), (t.muted, t.muted));
+
+        assert_eq!(StageTone::Done.marker_color(&t), t.accent);
+        assert_eq!(StageTone::Active.marker_color(&t), t.accent);
+        assert_eq!(StageTone::Pending.marker_color(&t), t.muted);
+        assert_eq!(StageTone::Failed.marker_color(&t), t.red);
     }
 
     /// Draw `widget` once to learn its rect, then press and release the pointer

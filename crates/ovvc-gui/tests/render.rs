@@ -2613,6 +2613,9 @@ fn design_size_screenshots_are_written() {
 
     let now = Instant::now();
     let startup = Startup::new(Plugins { allowed: 0 }, now);
+    // A guild is selected so the subtitle shows the join line the board draws
+    // instead of repeating the title.
+    let loader_state = populated_state();
     let mut harness = egui_kittest::Harness::builder()
         .with_size(vec2(380.0 + 16.0, 244.0 + 16.0))
         .with_context_setup(ovvc_gui::theme::install)
@@ -2622,7 +2625,7 @@ fn design_size_screenshots_are_written() {
         .build_ui_state(
             move |ui, startup| {
                 let mut actions = Vec::new();
-                ovvc_gui::startup_ui::draw(ui, startup, &AppState::new(), &mut actions, now);
+                ovvc_gui::startup_ui::draw(ui, startup, &loader_state, &mut actions, now);
             },
             startup,
         );

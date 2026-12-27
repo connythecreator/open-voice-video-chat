@@ -199,13 +199,26 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
     // Read the palette on every frame, not once when the widget is created:
     // a live preset change must restyle the grid without a restart.
     let palette = palette(ui.ctx());
+    paint_grid(ui, rect, cell, &palette);
+
+    response
+}
+
+/// Paint the animated grid into `rect`, one `cell` per square.
+///
+/// The loader strip and a stage row own their layout, so they paint the grid
+/// into a rect they already allocated instead of allocating another one. The
+/// mask, the colours and the repaint cadence are shared with [`spinner_sized`].
+pub fn paint_grid(ui: &egui::Ui, rect: egui::Rect, cell: f32, palette: &Palette) {
+    let cell = cell.max(2.0);
+    let gap = (cell * 0.25).max(1.0);
     let animated = crate::motion::enabled(ui.ctx());
     let elapsed_ms = if animated {
         (ui.input(|input| input.time) * 1000.0) as u64
     } else {
         0
     };
-    let colors = cell_colors(state_at_ms(elapsed_ms), &palette);
+    let colors = cell_colors(state_at_ms(elapsed_ms), palette);
 
     let painter = components::painter(ui);
     let radius = egui::CornerRadius::same((cell * 0.3).round().clamp(1.0, 4.0) as u8);
@@ -224,8 +237,6 @@ pub fn spinner_sized(ui: &mut egui::Ui, cell: f32) -> egui::Response {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(remaining.max(1)));
     }
-
-    response
 }
 
 #[cfg(test)]

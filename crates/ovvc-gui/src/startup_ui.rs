@@ -28,7 +28,9 @@ pub fn draw(
     crate::motion::install(ui.ctx(), state.reduced_motion, state.motion_level);
     let t = theme::palette(ui.ctx());
     let full = ui.max_rect();
-    components::painter(ui).rect_filled(full, 0.0, t.bg);
+    // The board draws the load surface on the panel tone, not the chat
+    // background: the compact frame is one flat #0C110D window.
+    components::painter(ui).rect_filled(full, 0.0, t.panel);
     components::painter(ui).rect_stroke(
         full.shrink(0.5),
         0.0,
@@ -42,7 +44,7 @@ pub fn draw(
 
     draw_strip(ui, full, startup, &t);
 
-    let body = Rect::from_min_max(pos2(full.min.x, full.min.y + 26.0), full.max);
+    let body = Rect::from_min_max(pos2(full.min.x, full.min.y + STRIP), full.max);
     components::scope_builder(
         ui,
         UiBuilder::new()
@@ -50,7 +52,7 @@ pub fn draw(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             components::gap(ui, vec2(0.0, 0.0));
-            components::space(ui, 8.0);
+            components::space(ui, 12.0);
 
             if phase == Phase::Failure {
                 draw_failure_header(ui, startup, width, &t, actions);
@@ -63,14 +65,14 @@ pub fn draw(
                 ui,
                 UiBuilder::new()
                     .max_rect(Rect::from_min_size(
-                        pos2(full.min.x + 16.0, full.min.y + stage_top(phase)),
-                        vec2(width - 32.0, 80.0),
+                        pos2(full.min.x + 12.0, full.min.y + stage_top(phase)),
+                        vec2(width - 24.0, STAGE_LIST),
                     ))
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
-                    components::gap(ui, vec2(0.0, 0.0));
+                    components::gap(ui, vec2(0.0, 4.0));
                     widgets::rule(ui, &t);
-                    components::space(ui, 4.0);
+                    components::space(ui, 3.0);
                     draw_stages(ui, startup, &t);
                 },
             );
@@ -95,19 +97,31 @@ pub fn draw(
                 );
             }
 
-            let footer_rect = Rect::from_min_size(
-                pos2(full.min.x, full.min.y + height - 40.0),
-                vec2(width, 40.0),
-            );
+            // The board places the footer rule on a band and the actions row
+            // 31px below it, so the two are positioned instead of stacked.
             components::scope_builder(
                 ui,
                 UiBuilder::new()
-                    .max_rect(footer_rect)
+                    .max_rect(Rect::from_min_size(
+                        pos2(full.min.x + 12.0, full.min.y + height - footer_band(phase)),
+                        vec2(width - 24.0, 1.0),
+                    ))
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     components::gap(ui, vec2(0.0, 0.0));
                     widgets::rule(ui, &t);
-                    components::space(ui, 8.0);
+                },
+            );
+            components::scope_builder(
+                ui,
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        pos2(full.min.x + 12.0, full.min.y + height - 32.0),
+                        vec2(width - 24.0, 20.0),
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    components::gap(ui, vec2(0.0, 0.0));
                     draw_footer(ui, startup, phase, &t, actions);
                 },
             );
@@ -115,10 +129,24 @@ pub fn draw(
     );
 }
 
+/// Height of the drag strip that carries the brand, the stage count and the
+/// loading grid. The board has no rule under it.
+const STRIP: f32 = 28.0;
+
+/// Height of the stage list, its rule and the gap above the first row.
+const STAGE_LIST: f32 = 91.0;
+
 /// The top of the stage list for the current phase. The failure header is
 /// taller than the progress header, so it pushes the stages down.
 pub fn stage_top(phase: Phase) -> f32 {
-    if phase == Phase::Failure { 138.0 } else { 92.0 }
+    if phase == Phase::Failure { 138.0 } else { 84.0 }
+}
+
+/// The height of the footer band, measured from its rule to the window edge.
+/// The board's compact frame carries a 63px band; a failure keeps the older
+/// 40px strip so its retry row stays on the same baseline.
+pub fn footer_band(phase: Phase) -> f32 {
+    if phase == Phase::Failure { 40.0 } else { 63.0 }
 }
 
 /// The top of the expanded log pane.
@@ -133,17 +161,12 @@ pub fn log_top(phase: Phase) -> f32 {
 /// The scroll-area height that leaves the log pane's 12px frame margins and
 /// the footer band free. This is the inner height `log_pane` is given.
 pub fn log_height(height: f32, phase: Phase) -> f32 {
-    (height - 40.0 - log_top(phase) - 24.0).max(0.0)
+    (height - footer_band(phase) - log_top(phase) - 24.0).max(0.0)
 }
 
 fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palette) {
-    let strip = Rect::from_min_size(full.min, vec2(full.width(), 26.0));
+    let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP));
     components::painter(ui).rect_filled(strip, 0.0, t.panel);
-    components::painter(ui).hline(
-        strip.x_range(),
-        strip.max.y - 0.5,
-        Stroke::new(1.0, t.border),
-    );
     components::scope_builder(
         ui,
         UiBuilder::new()
@@ -151,18 +174,23 @@ fn draw_strip(ui: &mut egui::Ui, full: Rect, startup: &Startup, t: &theme::Palet
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             components::gap(ui, vec2(0.0, 0.0));
-            components::space(ui, 12.0);
+            components::space(ui, 10.0);
             components::label(
                 ui,
                 RichText::new("ovvc")
                     .size(m::TYPE_LABEL)
                     .strong()
-                    .color(t.bright),
+                    .color(t.accent),
             );
+            components::space(ui, 8.0);
+            components::label(ui, RichText::new("//").size(m::TYPE_LABEL).color(t.muted));
+            components::space(ui, 8.0);
+            let count = format!("{} / {}", startup.done_count(), Stage::ALL.len());
+            components::label(ui, RichText::new(count).size(m::TYPE_LABEL).color(t.muted));
             components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
-                components::space(ui, 12.0);
-                let count = format!("{} / {}", startup.done_count(), Stage::ALL.len());
-                components::label(ui, RichText::new(count).size(m::TYPE_MICRO).color(t.muted));
+                components::space(ui, 10.0);
+                // The board's 19px grid: 5px cells with 2px gaps.
+                let _ = loading::spinner_sized(ui, 5.4);
             });
         },
     );
@@ -190,16 +218,15 @@ fn draw_progress_header(
         ("starting up", current_action(startup, state))
     };
     components::row(ui, |ui| {
-        components::space(ui, 16.0);
-        // The spinner is the real theme-mapped widget, not a drawn stand-in.
-        let _spinner = loading::spinner_sized(ui, 5.0);
-        components::space(ui, 11.0);
+        components::space(ui, 12.0);
+        // The board carries the loading grid in the strip, not beside the
+        // title, so this header is text only.
         components::allocate_ui_with_layout(
             ui,
-            vec2(ui.available_width() - 16.0, 52.0),
+            vec2(ui.available_width() - 12.0, 45.0),
             Layout::top_down(Align::Min),
             |ui| {
-                components::gap(ui, vec2(0.0, 2.0));
+                components::gap(ui, vec2(0.0, 0.0));
                 components::label(
                     ui,
                     RichText::new(title)
@@ -212,6 +239,7 @@ fn draw_progress_header(
                 } else {
                     t.text
                 };
+                components::space(ui, 10.0);
                 components::label(
                     ui,
                     RichText::new(action)
@@ -307,16 +335,18 @@ fn draw_failure_header(
 
 fn draw_stages(ui: &mut egui::Ui, startup: &Startup, t: &theme::Palette) {
     for stage in Stage::ALL {
-        let (marker, status, tone) = stage_row(stage, startup);
-        let response = widgets::stage_row(ui, marker, stage.label(), &status, tone, t);
+        let (status, tone) = stage_row(stage, startup);
+        let response = widgets::stage_row(ui, stage.label(), &status, tone, t);
         let _ = response;
     }
 }
 
-fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTone) {
+/// The status text and tone for one stage. The state itself is drawn as the
+/// row's marker, so no bracket glyph is returned.
+fn stage_row(stage: Stage, startup: &Startup) -> (String, StageTone) {
     match startup.stage(stage) {
-        StageState::Done(status) => ("[x]", status.clone(), StageTone::Done),
-        StageState::Active => ("[>]", "syncing".to_string(), StageTone::Active),
+        StageState::Done(status) => (status.clone(), StageTone::Done),
+        StageState::Active => ("syncing".to_string(), StageTone::Active),
         StageState::Pending => {
             // A stage that never ran because an earlier one failed is not
             // "waiting"; the design names it "not started".
@@ -325,9 +355,9 @@ fn stage_row(stage: Stage, startup: &Startup) -> (&'static str, String, StageTon
             } else {
                 "waiting"
             };
-            ("[ ]", status.to_string(), StageTone::Pending)
+            (status.to_string(), StageTone::Pending)
         }
-        StageState::Failed(reason) => ("[!]", reason.clone(), StageTone::Failed),
+        StageState::Failed(reason) => (reason.clone(), StageTone::Failed),
     }
 }
 
@@ -382,7 +412,6 @@ fn draw_footer(
     actions: &mut Vec<StartupAction>,
 ) {
     components::row(ui, |ui| {
-        components::space(ui, 16.0);
         match phase {
             Phase::Failure => {
                 // A plugin policy failure cannot be retried from here: the
@@ -491,20 +520,20 @@ fn draw_footer(
                         actions.push(StartupAction::CopyLog);
                     }
                 }
-                components::with_layout(ui, Layout::right_to_left(Align::Center), |ui| {
-                    components::space(ui, 16.0);
-                    if widgets::icon_text_button(
-                        ui,
-                        Icon::Close,
-                        "quit",
-                        "Quit before the main window opens",
-                        t,
-                    )
-                    .clicked()
-                    {
-                        actions.push(StartupAction::Quit);
-                    }
-                });
+                // The board keeps both footer controls on the left, 12px
+                // apart, rather than pushing quit to the far edge.
+                components::space(ui, 12.0);
+                if widgets::icon_text_button(
+                    ui,
+                    Icon::Close,
+                    "quit",
+                    "Quit before the main window opens",
+                    t,
+                )
+                .clicked()
+                {
+                    actions.push(StartupAction::Quit);
+                }
             }
         }
     });
@@ -514,7 +543,7 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
     if startup.gate_ready() {
         return "opening the main window".to_string();
     }
-    if matches!(startup.stage(Stage::Data), StageState::Active) {
+    if startup.migrating() {
         return "updating your data".to_string();
     }
     match startup.stage(Stage::Commune) {
@@ -548,7 +577,6 @@ fn current_action(startup: &Startup, state: &AppState) -> String {
 
 fn failure_title(failure: &Failure) -> &'static str {
     match failure.stage {
-        Stage::Data => "could not update your data",
         Stage::Settings => "could not load settings",
         Stage::Plugins => "could not load plugins",
         Stage::Commune => "could not reach the commune",
@@ -626,12 +654,12 @@ mod tests {
         let mut startup = Startup::new(Plugins { allowed: 0 }, now);
         startup.tick(Progress::default(), now + TIMEOUT);
         assert!(startup.failure().is_some());
-        let (marker, status, _) = stage_row(Stage::Dms, &startup);
-        assert_eq!(marker, "[ ]");
+        let (status, tone) = stage_row(Stage::Dms, &startup);
+        assert_eq!(tone, StageTone::Pending);
         assert_eq!(status, "not started");
 
         let fresh = Startup::new(Plugins { allowed: 0 }, now);
-        let (_, status, _) = stage_row(Stage::Dms, &fresh);
+        let (status, _) = stage_row(Stage::Dms, &fresh);
         assert_eq!(status, "waiting");
     }
 }
